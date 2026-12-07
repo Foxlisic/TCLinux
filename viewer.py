@@ -1,0 +1,505 @@
+"""F3 — просмотрщик в духе Lister: текст (1) / markdown или подсветка кода (2) / hex (3), кодировки, поиск.
+
+Файл не читается целиком: он отображается в память (mmap), и hex-режим рисует
+только видимые строки, поэтому открывается мгновенно даже файл на десятки ГБ.
+Текстовый режим декодирует первые TEXT_LIMIT байт.
+"""
+import mmap
+import os
+import stat
+
+from PySide6.QtCore import QEvent, Qt, QUrl
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase,
+                           QGuiApplication, QKeySequence, QPainter, QPalette, QSyntaxHighlighter,
+                           QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat)
+from PySide6.QtWidgets import (QAbstractScrollArea, QInputDialog, QMainWindow,
+                               QPlainTextEdit, QStackedWidget, QTextBrowser)
+
+import syntax
+
+TEXT_LIMIT = 8 << 20
+DEFAULT_SIZE = 12                     # Ctrl+0
+INLINE_CODE_BG = QColor("#ECECEC")    # `такие` фрагменты в markdown
+CODE_BLOCK_BG = QColor("#F5F5F5")     # блоки ``` ```
+ENCODINGS = ["utf-8", "cp1251", "cp866", "koi8-r", "latin-1"]
+MD_EXT = {".md", ".markdown", ".mdown", ".mkd", ".mkdn"}   # открываются сразу в режиме 2
+RU_FREQ = set("оеаинтсрвлОЕАИНТСРВЛ")   # частые русские буквы — для угадывания 8-битной кодировки
+
+
+def make_white(w):
+    """Белый фон и чёрный текст во всех состояниях окна — независимо от (серой) темы."""
+    pal = w.palette()
+    for g in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
+        pal.setColor(g, QPalette.Base, QColor("white"))
+        pal.setColor(g, QPalette.Text, QColor("black"))
+    w.setPalette(pal)
+
+
+class TokenHighlighter(QSyntaxHighlighter):
+    """Qt зовёт highlightBlock для каждой строки; мы не разбираем её заново,
+    а красим заранее найденные pygments куски этой строки."""
+
+    def __init__(self, doc, spans, table):
+        self.spans, self.table, self.cache = spans, table, {}
+        super().__init__(doc)                     # тут Qt сразу раскрасит документ
+
+    def _fmt(self, ttype):
+        f = self.cache.get(ttype)
+        if f is None:
+            f = QTextCharFormat()
+            st = syntax.style_for(self.table, ttype)
+            if st:
+                color, bold, italic = st
+                if color:
+                    f.setForeground(QColor(color))
+                if bold:
+                    f.setFontWeight(QFont.Bold)
+                f.setFontItalic(bool(italic))
+            self.cache[ttype] = f
+        return f
+
+    def highlightBlock(self, text):
+        for start, n, ttype in self.spans.get(self.currentBlock().blockNumber(), ()):
+            self.setFormat(start, n, self._fmt(ttype))
+
+
+def looks_binary(sample: bytes) -> bool:
+    return b"\0" in sample
+
+
+def guess_encoding(sample: bytes) -> str:
+    try:
+        sample.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError as e:
+        if e.reason == "unexpected end of data":   # выборку обрезали посреди символа
+            return "utf-8"
+    # Правильная 8-битная кодировка даёт больше всего частых русских букв
+    best, score = "latin-1", 0
+    for enc in ("cp1251", "koi8-r", "cp866"):
+        s = sum(ch in RU_FREQ for ch in sample.decode(enc, errors="replace"))
+        if s > score:
+            best, score = enc, s
+    return best
+
+
+class HexView(QAbstractScrollArea):
+    BPL = 16  # байт в строке
+
+    def __init__(self, data, font, parent=None):
+        super().__init__(parent)
+        self.data = data
+        self.size = len(data)
+        self.highlight = None                     # (offset, length) — найденное
+        self.offw = max(8, len(f"{self.size:X}"))
+        self.lines = (self.size + self.BPL - 1) // self.BPL   # до 2^31 строк = 32 ГБ
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.set_font(font)
+
+    def set_font(self, font):
+        self.setFont(font)
+        fm = self.fontMetrics()
+        self.cw, self.lh, self.asc = fm.horizontalAdvance("0"), fm.height(), fm.ascent()
+        self._update_scroll()
+        self.viewport().update()
+
+    def _page(self):
+        return max(1, self.viewport().height() // self.lh)
+
+    def _update_scroll(self):
+        sb = self.verticalScrollBar()
+        sb.setRange(0, max(0, self.lines - self._page()))
+        sb.setPageStep(self._page())
+        sb.setSingleStep(1)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._update_scroll()
+
+    def scroll_to_offset(self, off):
+        line = off // self.BPL
+        sb = self.verticalScrollBar()
+        if not (sb.value() <= line < sb.value() + self._page()):
+            sb.setValue(line - self._page() // 3)
+        self.viewport().update()
+
+    def top_offset(self):
+        return self.verticalScrollBar().value() * self.BPL
+
+    def paintEvent(self, _e):
+        p = QPainter(self.viewport())
+        pal = self.palette()
+        fg, dim, asc_c = pal.text().color(), QColor("#808080"), QColor("#0050A0")
+        hl = QColor("#FFE070")
+        x_hex = 4 + (self.offw + 2) * self.cw
+        x_asc = x_hex + (self.BPL * 3 + 2) * self.cw
+        first = self.verticalScrollBar().value()
+        for i in range(self._page() + 1):
+            off = (first + i) * self.BPL
+            if off >= self.size:
+                break
+            y = i * self.lh
+            chunk = self.data[off:off + self.BPL]
+            # подсветка найденного
+            if self.highlight:
+                h0, hn = self.highlight
+                for j in range(len(chunk)):
+                    if h0 <= off + j < h0 + hn:
+                        gap = 1 if j >= 8 else 0
+                        p.fillRect(x_hex + (j * 3 + gap) * self.cw, y, 2 * self.cw, self.lh, hl)
+                        p.fillRect(x_asc + j * self.cw, y, self.cw, self.lh, hl)
+            p.setPen(dim)
+            p.drawText(4, y + self.asc, f"{off:0{self.offw}X}")
+            p.setPen(fg)
+            hexs = " ".join(f"{b:02X}" for b in chunk[:8])
+            if len(chunk) > 8:
+                hexs += "  " + " ".join(f"{b:02X}" for b in chunk[8:])
+            p.drawText(x_hex, y + self.asc, hexs)
+            p.setPen(asc_c)
+            p.drawText(x_asc, y + self.asc, "".join(chr(b) if 32 <= b < 127 else "." for b in chunk))
+
+    def keyPressEvent(self, e):
+        sb, k = self.verticalScrollBar(), e.key()
+        moves = {Qt.Key_Up: -1, Qt.Key_Down: 1, Qt.Key_PageUp: -self._page(), Qt.Key_PageDown: self._page()}
+        if k in moves:
+            sb.setValue(sb.value() + moves[k])
+        elif k == Qt.Key_Home:
+            sb.setValue(0)
+        elif k == Qt.Key_End:
+            sb.setValue(sb.maximum())
+        else:
+            super().keyPressEvent(e)
+
+
+class ViewerWindow(QMainWindow):
+    def __init__(self, path: str, parent=None, font=None, title=None, on_font_size=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.path = path
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(0, "это не обычный файл")
+        self.f = open(path, "rb")
+        self.size = st.st_size
+        self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ) if self.size else b""
+        sample = bytes(self.map[:65536])
+
+        self.encoding = guess_encoding(sample)
+        self.text_loaded_as = self.md_loaded_as = self.code_loaded_as = None
+        self.lexer = syntax.lexer_for(path, sample.decode(self.encoding, errors="replace"))
+        self.hl = None
+        self.code_note = ""
+        self.needle = ""
+        self.hex_pos = 0                          # откуда искать дальше в hex
+
+        mono = QFont(font) if font else QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        self.on_font_size = on_font_size          # сообщить наружу новый размер — запомнить в настройках
+        self.text = QPlainTextEdit(readOnly=True)
+        self.text.setFont(mono)
+        self.text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.hexv = HexView(self.map, mono)
+        # Markdown рендерит сам Qt (md4c внутри QTextDocument): заголовки, списки, таблицы,
+        # [x]-задачи, код — без внешних зависимостей. Шрифт — обычный, размер — как у просмотрщика.
+        self.mono = mono
+        self.md = QTextBrowser()
+        self.md.setFont(QFont())                  # обычный шрифт; размер выставит _apply_size
+        self.md.setOpenLinks(False)              # ссылки разбираем сами: http — в браузер, .md — тут же
+        self.md.anchorClicked.connect(self._on_link)
+        self.md.document().setBaseUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(path)) + "/"))
+        self.code = QPlainTextEdit(readOnly=True)   # тот же виджет, что для текста, + раскраска
+        self.code.setFont(mono)
+        self.code.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        for w in (self.text, self.md, self.code, self.hexv):
+            make_white(w)
+            w.viewport().installEventFilter(self)  # Ctrl+колесо — масштаб
+        self._apply_size(mono.pointSize() if mono.pointSize() > 0 else DEFAULT_SIZE)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.text)
+        self.stack.addWidget(self.md)
+        self.stack.addWidget(self.code)
+        self.stack.addWidget(self.hexv)
+        self.setCentralWidget(self.stack)
+
+        self._build_menu()
+        self._place()
+        self.setWindowTitle(f"Просмотр — {title or path}")   # для файла с сервера — его адрес
+        if looks_binary(sample):
+            mode = "hex"
+        elif os.path.splitext(path)[1].lower() in MD_EXT:
+            mode = "md"
+        elif self.lexer:
+            mode = "code"
+        else:
+            mode = "text"
+        self.set_mode(mode)
+
+    def _place(self):
+        """По центру экрана, где главное окно, 80% ширины и высоты."""
+        p = self.parent()
+        screen = (p.screen() if p is not None else None) or QGuiApplication.primaryScreen()
+        a = screen.availableGeometry()
+        w, h = int(a.width() * 0.8), int(a.height() * 0.8)
+        self.setGeometry(a.x() + (a.width() - w) // 2, a.y() + (a.height() - h) // 2, w, h)
+
+    # ---------- масштаб ----------
+    def _apply_size(self, size):
+        size = max(6, min(40, size))
+        self.font_size = size
+        self.mono.setPointSize(size)
+        for w in (self.text, self.code):
+            w.setFont(self.mono)
+        self.hexv.set_font(self.mono)
+        body = QFont(self.md.font())
+        body.setPointSize(size)
+        self.md.setFont(body)
+
+    def zoom(self, delta):
+        new = DEFAULT_SIZE if delta == 0 else self.font_size + delta
+        if new != self.font_size:
+            self._apply_size(new)
+            self._status(f"шрифт {self.font_size} pt")
+            if self.on_font_size:
+                self.on_font_size(self.font_size)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Wheel and ev.modifiers() & Qt.ControlModifier:
+            self.zoom(1 if ev.angleDelta().y() > 0 else -1)
+            return True                           # не даём QPlainTextEdit зумить по-своему (без запоминания)
+        return super().eventFilter(obj, ev)
+
+    # ---------- меню / клавиши ----------
+    def _act(self, menu, title, keys, fn, checkable=False):
+        a = QAction(title, self, checkable=checkable)
+        a.setShortcuts([QKeySequence(k) for k in keys])
+        a.triggered.connect(lambda _=False: fn())
+        menu.addAction(a)
+        return a
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        m = mb.addMenu("Файл")
+        self._act(m, "Закрыть", ["Esc", "F10"], self.close)
+
+        m = mb.addMenu("Вид")
+        g = QActionGroup(self)
+        self.a_text = self._act(m, "Текст", ["1"], lambda: self.set_mode("text"), True)
+        # «2» — «красивый» вид: для кода подсветка, для остального — markdown
+        self.a_md = self._act(m, "Подсветка кода / Markdown", ["2"],
+                              lambda: self.set_mode("code" if self.lexer else "md"), True)
+        self.a_hex = self._act(m, "Hex", ["3"], lambda: self.set_mode("hex"), True)
+        for a in (self.a_text, self.a_md, self.a_hex):
+            g.addAction(a)
+        m.addSeparator()
+        self.a_wrap = self._act(m, "Перенос строк", ["W"], self.toggle_wrap, True)
+        self.a_wrap.setChecked(True)
+        m.addSeparator()
+        self._act(m, "Крупнее", ["Ctrl+=", "Ctrl++"], lambda: self.zoom(1))
+        self._act(m, "Мельче", ["Ctrl+-"], lambda: self.zoom(-1))
+        self._act(m, f"Обычный размер ({DEFAULT_SIZE} pt)", ["Ctrl+0"], lambda: self.zoom(0))
+
+        m = mb.addMenu("Кодировка")
+        g = QActionGroup(self)
+        self.enc_actions = {}
+        for i, enc in enumerate(ENCODINGS):
+            a = self._act(m, enc.upper(), [f"Ctrl+{i + 1}"], lambda e=enc: self.set_encoding(e), True)
+            g.addAction(a)
+            self.enc_actions[enc] = a
+        self.enc_actions[self.encoding].setChecked(True)
+
+        m = mb.addMenu("Поиск")
+        self._act(m, "Найти…", ["F7", "Ctrl+F"], self.find)
+        self._act(m, "Найти далее", ["F3"], lambda: self.find_next(False))
+        self._act(m, "Найти назад", ["Shift+F3"], lambda: self.find_next(True))
+
+    # ---------- режимы ----------
+    def set_mode(self, mode):
+        self.mode = mode
+        if mode == "text":
+            self._load_text()
+            self.stack.setCurrentWidget(self.text)
+            self.a_text.setChecked(True)
+        elif mode == "md":
+            self._load_md()
+            self.stack.setCurrentWidget(self.md)
+            self.a_md.setChecked(True)
+        elif mode == "code":
+            self._load_code()
+            self.stack.setCurrentWidget(self.code)
+            self.a_md.setChecked(True)
+        else:
+            self.stack.setCurrentWidget(self.hexv)
+            self.a_hex.setChecked(True)
+        self.stack.currentWidget().setFocus()
+        self._status()
+
+    def _load_text(self):
+        if self.text_loaded_as == self.encoding:
+            return
+        raw = bytes(self.map[:TEXT_LIMIT])
+        self.text.setPlainText(raw.decode(self.encoding, errors="replace"))
+        self.text_loaded_as = self.encoding
+
+    def _load_md(self):
+        if self.md_loaded_as == self.encoding:
+            return
+        raw = bytes(self.map[:TEXT_LIMIT])
+        self.md.setMarkdown(raw.decode(self.encoding, errors="replace"))
+        self._shade_code()
+        self.md_loaded_as = self.encoding
+
+    def _shade_code(self):
+        """Qt рендерит `код` и ```блоки``` моноширинным шрифтом, но без фона. Добавляем:
+        блокам кода — фон на всю ширину, `инлайн-коду` — серую подложку под текстом.
+        Сначала собираем диапазоны, потом красим: правка формата во время обхода дробит фрагменты."""
+        doc = self.md.document()
+        blocks, spans = [], []
+        b = doc.begin()
+        while b.isValid():
+            bf = b.blockFormat()
+            ranges = [r for r in b.textFormats() if self._is_mono(r.format)]
+            fenced = bf.hasProperty(QTextFormat.BlockCodeFence) or bf.hasProperty(QTextFormat.BlockCodeLanguage)
+            whole = b.length() > 1 and sum(r.length for r in ranges) >= b.length() - 1   # отступный блок кода
+            if fenced or whole:
+                blocks.append(b.position())
+            else:
+                spans += [(b.position() + r.start, r.length) for r in ranges]
+            b = b.next()
+        cur = QTextCursor(doc)
+        cur.beginEditBlock()
+        bfmt = QTextBlockFormat()
+        bfmt.setBackground(CODE_BLOCK_BG)
+        for pos in blocks:
+            cur.setPosition(pos)
+            cur.mergeBlockFormat(bfmt)
+        cfmt = QTextCharFormat()
+        cfmt.setBackground(INLINE_CODE_BG)
+        for start, n in spans:
+            cur.setPosition(start)
+            cur.setPosition(start + n, QTextCursor.KeepAnchor)
+            cur.mergeCharFormat(cfmt)
+        cur.endEditBlock()
+
+    @staticmethod
+    def _is_mono(fmt):
+        if fmt.fontFixedPitch():
+            return True
+        fams = fmt.fontFamilies() or []
+        fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
+        return any(f == fixed or "mono" in f.lower() or "courier" in f.lower() for f in fams)
+
+    def _load_code(self):
+        if self.code_loaded_as == self.encoding:
+            return
+        raw = bytes(self.map[:TEXT_LIMIT])
+        text = syntax.normalize(raw.decode(self.encoding, errors="replace"))
+        if self.hl:
+            self.hl.setDocument(None)            # старую раскраску — отцепить
+            self.hl = None
+        self.code.setPlainText(text)
+        if len(raw) > syntax.HIGHLIGHT_LIMIT:
+            self.code_note = f"файл больше {syntax.HIGHLIGHT_LIMIT >> 20} МБ — без подсветки"
+        else:
+            self.code_note = ""
+            self.hl = TokenHighlighter(self.code.document(), syntax.token_spans(text, self.lexer),
+                                       syntax.style_table())
+        self.code_loaded_as = self.encoding
+
+    def _on_link(self, url: QUrl):
+        if url.scheme() in ("http", "https", "mailto", "ftp"):
+            QDesktopServices.openUrl(url)
+            return
+        target = url.toLocalFile() if url.isLocalFile() else url.path()
+        if not target:                            # чистый #якорь
+            if url.fragment():
+                self.md.scrollToAnchor(url.fragment())
+            return
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(os.path.abspath(self.path)), target)
+        target = os.path.normpath(target)
+        if os.path.isfile(target):
+            ViewerWindow(target, self.parent(), font=self.mono,
+                         on_font_size=self.on_font_size).show()   # соседний .md — в новом окне
+        else:
+            self._status(f"ссылка не найдена: {target}")
+
+    def set_encoding(self, enc):
+        self.encoding = enc
+        self.enc_actions[enc].setChecked(True)
+        if self.mode == "text":
+            self._load_text()
+        elif self.mode == "md":
+            self._load_md()
+        elif self.mode == "code":
+            self._load_code()
+        self._status()
+
+    def toggle_wrap(self):
+        mode = QPlainTextEdit.WidgetWidth if self.a_wrap.isChecked() else QPlainTextEdit.NoWrap
+        self.text.setLineWrapMode(mode)
+        self.code.setLineWrapMode(mode)
+
+    def _status(self, extra=""):
+        names = {"text": "текст (1)", "md": "markdown (2)", "hex": "hex (3)",
+                 "code": f"подсветка: {self.lexer.name if self.lexer else ''} (2)"}
+        parts = [f"{self.size:,} байт".replace(",", " "), self.encoding.upper(), names[self.mode]]
+        if self.mode == "code" and self.code_note:
+            parts.append(self.code_note)
+        if self.mode in ("text", "md", "code") and self.size > TEXT_LIMIT:
+            parts.append(f"показаны первые {TEXT_LIMIT >> 20} МБ — весь файл в hex (3)")
+        if extra:
+            parts.append(extra)
+        self.statusBar().showMessage("   |   ".join(parts))
+
+    # ---------- поиск ----------
+    def find(self):
+        s, ok = QInputDialog.getText(self, "Поиск", "Искать:", text=self.needle)
+        if ok and s:
+            self.needle = s
+            self.hex_pos = self.hexv.top_offset()
+            self.find_next(False, first=True)
+
+    def find_next(self, backward, first=False):
+        if not self.needle:
+            self.find()
+            return
+        if self.mode == "hex":
+            found = self._find_hex(backward, first)
+        else:                                     # QPlainTextEdit и QTextBrowser ищут одинаково
+            found = self._find_text({"text": self.text, "md": self.md, "code": self.code}[self.mode], backward)
+        self._status("" if found else f"«{self.needle}» не найдено")
+
+    def _find_text(self, w, backward):
+        def go():
+            if backward:
+                return w.find(self.needle, QTextDocument.FindBackward)
+            return w.find(self.needle)
+        if go():
+            return True
+        # дошли до края — пробуем с другого конца
+        cur = w.textCursor()
+        cur.movePosition(QTextCursor.End if backward else QTextCursor.Start)
+        w.setTextCursor(cur)
+        return go()
+
+    def _find_hex(self, backward, first):
+        nb = self.needle.encode(self.encoding, errors="replace")
+        if not self.size:
+            return False
+        if backward:
+            pos = self.map.rfind(nb, 0, max(0, self.hex_pos - 1 + len(nb)))
+        else:
+            pos = self.map.find(nb, self.hex_pos if first else self.hex_pos + 1)
+        if pos < 0:
+            return False
+        self.hex_pos = pos
+        self.hexv.highlight = (pos, len(nb))
+        self.hexv.scroll_to_offset(pos)
+        return True
+
+    def closeEvent(self, e):
+        self.hexv.data = b""                 # отцепить view до закрытия mmap
+        self.hexv.size = 0
+        if isinstance(self.map, mmap.mmap):
+            self.map.close()
+        self.f.close()
+        super().closeEvent(e)
