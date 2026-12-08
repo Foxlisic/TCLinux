@@ -64,6 +64,8 @@ class DbConnectionsDialog(QDialog):
             self.f_save.setEnabled(False)
             self.f_save.setToolTip("Хранилище недоступно (pip install keyring + GNOME Keyring/KWallet). "
                                    "Пароль будет спрошен при подключении и забыт при выходе.")
+        self.f_mig = QLineEdit()
+        self.f_mig.setPlaceholderText("~/proj/database/migrations или sftp://prod/var/www/app/database/migrations")
         self.f_db = QLineEdit()
         self.f_db.setPlaceholderText("пусто — показать все доступные базы")
         hint = QLabel("Хост и порт — как база видна <b>с SSH-сервера</b> (обычно 127.0.0.1), "
@@ -83,6 +85,7 @@ class DbConnectionsDialog(QDialog):
         form.addRow("Пароль:", self.f_pass)
         form.addRow("", self.f_save)
         form.addRow("База:", self.f_db)
+        form.addRow("Миграции Laravel:", self.f_mig)
         form.addRow("", hint)
         form.addRow("", test)
         self.formw = QWidget()
@@ -122,6 +125,7 @@ class DbConnectionsDialog(QDialog):
         c.port = self.f_port.value()
         c.user = self.f_user.text().strip()
         c.database = self.f_db.text().strip()
+        c.migrations_dir = self.f_mig.text().strip()
         was_saved = c.save_password
         c.save_password = self.f_save.isChecked() and self.f_save.isEnabled()
         if was_saved and not c.save_password:
@@ -141,6 +145,7 @@ class DbConnectionsDialog(QDialog):
         self.f_port.setValue(c.port)
         self.f_user.setText(c.user)
         self.f_db.setText(c.database)
+        self.f_mig.setText(c.migrations_dir)
         self.f_save.setChecked(c.save_password)
         self.f_pass.clear()
         known = c.id in self.passwords or self.secrets.get(c) is not None

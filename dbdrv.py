@@ -34,17 +34,27 @@ class ReadOnlyNotConfirmed(DbError):
     pass
 
 
+class DdlFailed(DbError):
+    """Изменение структуры не удалось; done — что успело выполниться до ошибки."""
+
+    def __init__(self, msg, done):
+        super().__init__(msg)
+        self.done = done
+
+
 class ReadOnlyLost(DbError):
     """После запроса сеанс перестал быть «только чтение» — сеанс уже закрыт."""
 
 
 class Session:
-    def __init__(self, conf: DbConn, raw, version: str, can_write, ro_check=None, canceller=None):
+    def __init__(self, conf: DbConn, raw, version: str, can_write, ro_check=None, canceller=None,
+                 rw_connect=None):
         self.conf, self.raw, self.version, self.can_write = conf, raw, version, can_write
         self.lock = threading.Lock()          # один сеанс — один запрос за раз
         self.writable: set[str] = set()       # «база.таблица», где запись разрешена вручную (шаг 4), только в памяти
         self.ro_check = ro_check              # (sql, ожидаемое значение) — проверка режима после запроса
         self.canceller = canceller            # как прервать идущий запрос на сервере
+        self.rw_connect = rw_connect          # короткое соединение БЕЗ «только чтение» — только для DDL
         self.closed = False
 
     def run_user(self, sql: str, use_db: str | None = None, max_rows: int = 100_000):
@@ -106,6 +116,34 @@ class Session:
             self._verify_read_only()
             return affected, committed
 
+    def run_ddl(self, statements):
+        """Изменение структуры: [(sql, в_транзакции)] — через ОТДЕЛЬНОЕ короткое соединение,
+        закрываемое сразу после. Основной сеанс так и остаётся «только чтение»."""
+        return self.with_rw(lambda c: exec_ddl(c.cursor(), self.conf.kind, statements))
+
+    def with_rw(self, fn, use_db=None):
+        """fn(rw_соединение) на коротком соединении БЕЗ «только чтение» (DDL, журнал, migrations).
+        Ожидание блокировки ограничено: если таблицу кто-то держит — ошибка через секунды,
+        а не очередь запросов сайта за нашим ALTER. Соединение закрывается в любом случае."""
+        if not self.rw_connect:
+            raise DbError("изменение структуры для этого подключения недоступно")
+        with self.lock:                       # не пересечься со своей же открытой транзакцией записи
+            c = self.rw_connect()
+            try:
+                cur = c.cursor()
+                if self.conf.kind == "mysql":
+                    cur.execute("SET SESSION lock_wait_timeout = 10")
+                    if use_db:
+                        cur.execute("USE `" + use_db.replace("`", "``") + "`")
+                else:
+                    cur.execute("SET lock_timeout = '5s'")
+                return fn(c)
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
     def _verify_read_only(self):
         if not self.ro_check:
             return
@@ -152,6 +190,47 @@ class Session:
             self.raw.close()
         except Exception:
             pass
+
+
+def exec_ddl(cur, kind, statements):
+    """Выполнить [(sql, в_транзакции)]. PostgreSQL: подряд идущие транзакционные — одной транзакцией
+    (ошибка — откат всей группы); CREATE/DROP INDEX CONCURRENTLY — отдельно, вне транзакции.
+    Ошибка -> DdlFailed с перечнем уже выполненного."""
+    done = []
+    try:
+        if kind == "mysql":
+            for sql, _tx in statements:
+                cur.execute(sql)
+                done.append(sql)
+            return done
+        i = 0
+        while i < len(statements):
+            if statements[i][1]:
+                group = []
+                while i < len(statements) and statements[i][1]:
+                    group.append(statements[i][0])
+                    i += 1
+                cur.execute("BEGIN")
+                try:
+                    for sql in group:
+                        cur.execute(sql)
+                    cur.execute("COMMIT")
+                except BaseException:
+                    try:
+                        cur.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                done += group
+            else:
+                cur.execute(statements[i][0])
+                done.append(statements[i][0])
+                i += 1
+        return done
+    except DdlFailed:
+        raise
+    except Exception as e:
+        raise DdlFailed(str(e), done) from e
 
 
 def _import(name, pip):
@@ -224,7 +303,12 @@ def _open_mysql(conf, password, host, port, pymysql) -> Session:
             c.execute(f"KILL QUERY {conn_id:d}")
         finally:
             k.close()
-    return Session(conf, raw, f"MySQL {version}", can_write, ro_check=(ro_sql, "1"), canceller=kill)
+    def rw():
+        return pymysql.connect(host=host, port=int(port), user=conf.user, password=password,
+                               database=conf.database or None, charset="utf8mb4",
+                               connect_timeout=CONNECT_TIMEOUT, autocommit=True, client_flag=0)
+    return Session(conf, raw, f"MySQL {version}", can_write, ro_check=(ro_sql, "1"), canceller=kill,
+                   rw_connect=rw)
 
 
 _WRITE_PRIVS = {"ALL", "ALL PRIVILEGES", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER",
@@ -272,8 +356,12 @@ def _open_pg(conf, password, host, port, psycopg) -> Session:
         raise
     cancel = getattr(raw, "cancel_safe", None) or getattr(raw, "cancel", None)
     # после запроса проверяем режим ПО УМОЛЧАНИЮ для сеанса: именно его снял бы set_config(…, false)
+    def rw():
+        return psycopg.connect(host=host, port=int(port), user=conf.user, password=password,
+                               dbname=conf.database or "postgres", connect_timeout=CONNECT_TIMEOUT,
+                               autocommit=True)
     return Session(conf, raw, f"PostgreSQL {version}", can_write,
-                   ro_check=("SHOW default_transaction_read_only", "on"), canceller=cancel)
+                   ro_check=("SHOW default_transaction_read_only", "on"), canceller=cancel, rw_connect=rw)
 
 
 def _pg_can_write(cur):

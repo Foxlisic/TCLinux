@@ -31,8 +31,8 @@ opened = []
 def opener(db): opened.append(db); return FakeSession("mysql", db)
 fs = DbFS(DbConn(name="prod", user="ro"), opener)
 assert fs.uri("/app") == "db://prod/app" and fs.uri("/") == "db://prod/"
-assert fs.isdir("/") and fs.isdir("/app") and not fs.isdir("/app/users")
-assert fs.existing_dir("/app/users") == "/app" and fs.existing_dir("/") == "/"
+assert fs.isdir("/") and fs.isdir("/app") and fs.isdir("/app/users") and not fs.isdir("/app/users/id")
+assert fs.existing_dir("/app/users") == "/app/users" and fs.existing_dir("/") == "/"
 assert fs.ensure("/") and fs.ensure("/app") and opened == [None]   # у MySQL один сеанс на всё
 dbs = {e.name: e for e in fs.listdir("/")}
 assert dbs["app"].is_dir and dbs["app"].rows == 2 and dbs["app"].size == 5_000_000 and not dbs["app"].system
@@ -40,11 +40,11 @@ assert dbs["mysql"].system and dbs["empty"].size is None
 t = {e.name: e for e in fs.listdir("/app")}
 assert t["users"].rows == 12_400_000 and not t["users"].exact and t["users"].kind == "InnoDB" and t["users"].comment == "пользователи"
 assert t["cfg"].exact and t["v_active"].kind == "view" and t["v_active"].rows is None
-assert t["users"].path == "/app/users" and not t["users"].is_dir and t["users"].mtime == 1700000000
+assert t["users"].path == "/app/users" and t["users"].is_dir and t["users"].mtime == 1700000000   # в таблицу «заходим»
 assert not any(e.writable for e in t.values())                     # по умолчанию писать нельзя никуда
 fs.writable.add("app.cfg")
 assert {e.name for e in fs.listdir("/app") if e.writable} == {"cfg"}
-try: fs.listdir("/app/users"); assert 0
+try: fs.listdir("/app/users/id"); assert 0
 except NotADirectoryError: pass
 # подключение к одной базе: в списке только она
 fs1 = DbFS(DbConn(name="one", user="ro", database="app"), opener); fs1.ensure("/")
@@ -84,6 +84,10 @@ class SchemaSession(FakeSession):
         super().__init__(kind); s.n = rows_n; s.pk = pk
     def query(s, sql, args=None):
         s.log.append((sql, args))
+        if "TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH" in sql:
+            return [], [(5_000_000, 2_000_000_000)]
+        if "reltuples::bigint, pg_total_relation_size" in sql:
+            return [], [(42, 8192)]
         if "information_schema.COLUMNS" in sql:
             return [], [("id", "int(11)", "NO", None, "PRI", "auto_increment", ""),
                         ("name", "varchar(64)", "YES", None, "", "", "имя"), ("data", "blob", "YES", None, "", "", "")]
@@ -97,7 +101,7 @@ class SchemaSession(FakeSession):
             assert args == ('"audit"."log"',)
             return [], [("id", "bigint", False, "nextval('log_id_seq'::regclass)", ""), ("msg", "text", True, None, "текст")]
         if "pg_index ix" in sql:
-            return [], [("log_pkey", True, True, "btree", "CREATE UNIQUE INDEX log_pkey ON audit.log USING btree (id)", ["id"])]
+            return [], [("log_pkey", True, True, "btree", "CREATE UNIQUE INDEX log_pkey ON audit.log USING btree (id)", ["id"], "log_pkey")]
         if sql.startswith("SELECT * FROM"):                       # выгрузка: «таблица» из s.n строк
             ids = list(range(1, s.n + 1))
             if "WHERE `id` > %s" in sql: ids = [i for i in ids if i > args[0]]
@@ -117,7 +121,16 @@ pg = DbFS(DbConn(name="pg", kind="postgres", user="ro"), lambda db: SchemaSessio
 pg.ensure("/shop")
 info = pg.describe("shop", "audit.log")
 assert info["pk"] == ["id"] and info["columns"][0]["key"] == "PRI" and info["columns"][1]["null"]
-assert "CREATE UNIQUE INDEX" in info["ddl"]
+assert "CREATE UNIQUE INDEX" in info["ddl"] and info["indexes"][0]["constraint"] == "log_pkey"
+assert (info["rows"], info["size"]) == (42, 8192)
+assert (fs.describe("app", "users")["rows"], fs.describe("app", "users")["size"]) == (5_000_000, 2_000_000_000)
+# уровень «структура таблицы»: таблица — каталог, поля — записи с типом/размером/NULL/ключом
+assert fs.isdir("/app/users") and not fs.isdir("/app/users/id") and fs.lexists("/app/users/id")
+assert fs.existing_dir("/app/users/id") == "/app/users"
+cols = {e.name: e for e in fs.listdir("/app/users")}
+assert cols["id"].keys == "PRI" and cols["id"].kind == "int" and cols["id"].length == "11" and not cols["id"].nullable
+assert cols["name"].keys == "IDX" and cols["name"].length == "64" and cols["name"].nullable and cols["name"].comment == "имя"
+assert cols["data"].keys == "" and cols["data"].path == "/app/users/data"
 
 # ---------- F5: CSV ----------
 class UI:

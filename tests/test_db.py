@@ -80,6 +80,7 @@ class FakeCur:
         c = s.c; c.log.append(sql); s.description = None
         if sql == "SET SESSION TRANSACTION READ ONLY":
             if not c.ignore_ro: c.ro = 1
+        elif sql in ("SET SESSION lock_wait_timeout = 10", "SET lock_timeout = '5s'", "BEGIN"): c.ddl.append(sql)
         elif sql.startswith("SET SESSION MAX_EXECUTION_TIME") and c.mariadb: raise Exception("unknown var")
         elif sql.startswith("SET SESSION"): pass
         elif sql == "SELECT @@SESSION.transaction_read_only":
@@ -93,6 +94,9 @@ class FakeCur:
         elif sql in ("START TRANSACTION READ WRITE", "BEGIN READ WRITE"): c.tx = "open"
         elif sql == "COMMIT": c.tx = "commit"
         elif sql == "ROLLBACK": c.tx = "rollback"
+        elif sql.startswith(("ALTER ", "CREATE ", "DROP ")):
+            if "FAILDDL" in sql: raise Exception("Lock wait timeout exceeded")
+            c.ddl.append(sql)
         elif sql.startswith("WRITESQL"):
             if "fail" in sql: raise Exception("deadlock")
             s.rowcount = 0 if "none" in sql else 7
@@ -113,7 +117,7 @@ class FakeCur:
     def fetchall(s): r = s.res; s.res = None; return r
     def close(s): pass
 class FakeConn:
-    def __init__(s, **kw): s.kw = kw; s.log = []; s.ro = 0; s.closed = False; s.ignore_ro = False; s.old = False; s.mariadb = False
+    def __init__(s, **kw): s.kw = kw; s.log = []; s.ro = 0; s.closed = False; s.ignore_ro = False; s.old = False; s.mariadb = False; s.ddl = []
     def cursor(s): return FakeCur(s)
     def close(s): s.closed = True
 def driver(**flags):
@@ -208,4 +212,29 @@ try: s.run_write("WRITESQL fail", "app", lambda k: True); assert 0
 except Exception as e: assert "deadlock" in str(e)
 assert c.tx == "rollback"
 s2 = dbdrv.open_session(pg, "pw", "h", 1, drivers={"postgres": driver()[0]})
+# ---------- изменение структуры: отдельное соединение, основной сеанс не трогаем ----------
+mod, made = driver()
+s = dbdrv.open_session(my, "pw", "h", 1, drivers={"mysql": mod}); main = made[0]
+done = s.run_ddl([("ALTER TABLE `t` ADD COLUMN `a` int NULL, LOCK=NONE", False)])
+rw = made[-1]
+assert rw is not main and rw.closed and not main.closed                      # короткое соединение — и закрыто
+assert rw.ddl == ["SET SESSION lock_wait_timeout = 10", "ALTER TABLE `t` ADD COLUMN `a` int NULL, LOCK=NONE"]
+assert "SET SESSION TRANSACTION READ ONLY" not in rw.log and main.ddl == []  # DDL — не в основном сеансе
+assert done == ["ALTER TABLE `t` ADD COLUMN `a` int NULL, LOCK=NONE"]
+s.run_user("USERSQL x")                                                      # основной сеанс по-прежнему «только чтение»
+try: s.run_ddl([("ALTER TABLE FAILDDL", False)]); assert 0
+except dbdrv.DdlFailed as e: assert e.done == [] and "Lock wait" in str(e) and made[-1].closed
+# PostgreSQL: транзакционные — группой в BEGIN/COMMIT, CONCURRENTLY — отдельно
+mod, made = driver()
+s = dbdrv.open_session(pg, "pw", "h", 1, drivers={"postgres": mod})
+s.run_ddl([("ALTER TABLE t ADD COLUMN a int", True), ("ALTER TABLE t RENAME COLUMN a TO b", True),
+           ("CREATE INDEX CONCURRENTLY i ON t (b)", False)])
+rw = made[-1]
+assert rw.ddl == ["SET lock_timeout = '5s'", "BEGIN", "ALTER TABLE t ADD COLUMN a int",
+                  "ALTER TABLE t RENAME COLUMN a TO b", "CREATE INDEX CONCURRENTLY i ON t (b)"]
+assert rw.tx == "commit" and "options" not in rw.kw                          # без default_transaction_read_only
+try: s.run_ddl([("ALTER TABLE t ADD COLUMN c int", True), ("CREATE INDEX FAILDDL", False)]); assert 0
+except dbdrv.DdlFailed as e: assert e.done == ["ALTER TABLE t ADD COLUMN c int"]   # видно, что успело выполниться
+try: s.run_ddl([("ALTER TABLE t ADD COLUMN d int", True), ("ALTER TABLE FAILDDL", True)]); assert 0
+except dbdrv.DdlFailed as e: assert e.done == [] and made[-1].tx == "rollback"     # транзакция откатилась целиком
 print("db ok")

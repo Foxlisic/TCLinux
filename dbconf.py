@@ -34,6 +34,7 @@ class DbConn:
     user: str = ""
     database: str = ""              # пусто — показать все доступные базы
     ssh: str = ""                   # alias из ~/.ssh/config / user@host[:port]; пусто — напрямую
+    migrations_dir: str = ""        # каталог миграций Laravel (database/migrations): путь или sftp://…
     save_password: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 

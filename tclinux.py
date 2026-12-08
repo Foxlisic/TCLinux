@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""TCLinux — минимальный мокап Total Commander под Linux (PySide6).
+"""TCLinux — двухпанельный файловый менеджер для Linux в духе Total Commander (Python + PySide6).
 
-Что умеет сейчас:
-  * две панели, активная подсвечивается;
-  * навигация мышкой: двойной клик по папке / [..], клик по заголовку — сортировка;
-  * клавиатура: Enter, Backspace (вверх), Tab (сменить панель), Insert/пробел (пометка);
-  * файлы по двойному клику открываются через xdg-open;
-  * строка пути, статус выделения, командная строка, кнопки F3..F8 (пока заглушки);
-  * окно обычное — распахивается/сворачивается штатно.
+Локальные файлы и SFTP-серверы в одних панелях с вкладками и закладками; просмотр (F3) с
+markdown и подсветкой кода; базы данных MySQL/PostgreSQL — только чтение по умолчанию,
+запись и изменение структуры — вручную по таблице, с подтверждением.
+Подробности — README.md, история версий — CHANGELOG.md.
 """
 import os
 import re
@@ -20,6 +17,7 @@ import time
 from datetime import datetime
 
 import fileops
+from version import APP_NAME, __version__
 from bg import run_bg
 import bg
 import posixpath
@@ -31,6 +29,7 @@ import dataclasses
 from dbfs import DbFS
 from db_viewer import DbTableWindow
 from db_schema import SchemaWindow
+import db_struct
 from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
@@ -41,7 +40,7 @@ from viewer import ViewerWindow
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence,
-                           QPainter, QPalette)
+                           QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QMenu, QSystemTrayIcon, QStackedWidget, QTabBar, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QSplitterHandle, QPushButton, QSplitter, QStyle, QToolBar,
@@ -87,8 +86,46 @@ def db_icons():
             db=pick(("server-database", "network-server-database", "folder-database", "drive-harddisk"),
                     QStyle.SP_DriveHDIcon),
             table=pick(("x-office-spreadsheet", "table", "view-form-table"), QStyle.SP_FileIcon),
-            view=pick(("view-filter", "view-list-details", "document-preview"), QStyle.SP_FileDialogContentsView))
+            view=pick(("view-filter", "view-list-details", "document-preview"), QStyle.SP_FileDialogContentsView),
+            pk=_key_icon("#D4A017"), idx=_key_icon("#8A8A8A"), field=_field_icon("#6C8EBF"))
     return _DB_ICONS
+
+
+def _key_icon(color):
+    """Ключ: кольцо + стержень + бородка. Золотой — первичный ключ, серый — входит в индекс."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(QColor(color), 9)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawEllipse(6, 18, 26, 26)
+    p.drawLine(32, 31, 58, 31)
+    p.drawLine(50, 31, 50, 44)
+    p.drawLine(41, 31, 41, 41)
+    p.end()
+    return QIcon(pm)
+
+
+def _field_icon(color):
+    """Обычное поле: столбец таблицы — рамка с закрашенной шапкой. Спокойный цвет, чтобы ключи выделялись."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    c = QColor(color)
+    p.setPen(QPen(c, 5))
+    p.setBrush(Qt.NoBrush)
+    p.drawRoundedRect(20, 8, 24, 48, 4, 4)
+    p.setPen(Qt.NoPen)
+    p.setBrush(c)
+    p.drawRect(20, 8, 24, 13)
+    p.setPen(QPen(c, 3))
+    p.drawLine(20, 35, 44, 35)
+    p.end()
+    return QIcon(pm)
 
 
 def fmt_bytes(n):
@@ -587,11 +624,20 @@ class FilePanel(QFrame):
         return super().eventFilter(obj, ev)
 
 
+def _depth(path):
+    return len([p for p in (path or "").split("/") if p])
+
+
 class DbPanel(FilePanel):
     """Панель базы данных. Вкладки, курсор, сортировка, пометки, Ctrl+R — от FilePanel;
-    свои только колонки и откуда берутся записи. Ничего не меняет: только чтение."""
+    свои только колонки и откуда берутся записи. Уровни: базы -> таблицы -> структура таблицы.
+    Изменения (запись, структура) — только для таблиц, разрешённых вручную клавишей Insert."""
 
     DEFAULT_SORT = COL_NAME
+
+    @property
+    def level(self):
+        return _depth(self.path)               # 0 — базы, 1 — таблицы, 2 — поля таблицы
 
     def _fit_columns(self):
         """Имя — главное: тянется на всё свободное место. Комментарий — по содержимому,
@@ -605,10 +651,20 @@ class DbPanel(FilePanel):
         return scheme(fs) != "db"
 
     def _key_hook(self, ev):
-        # Insert — разрешить/запретить запись в таблицу (в панели базы он не помечает: помечать
-        # там нечего; пометка, если нужна, — пробелом). Случайно Insert не нажать — без вопроса.
-        if ev.key() == Qt.Key_Insert and not ev.modifiers():
-            self.toggle_writable()
+        # В списке таблиц Insert — разрешить/запретить запись в таблицу.
+        # В структуре таблицы: Insert — новое поле, Del — удалить поле (F4 и Enter — в главном окне/enter).
+        # Помечать здесь — пробелом.
+        if ev.modifiers():
+            return False
+        main = self.window()
+        if ev.key() == Qt.Key_Insert:
+            if self.level == 1:
+                self.toggle_writable()
+            elif self.level == 2:
+                db_struct.add_field(main, self)
+            return True
+        if ev.key() == Qt.Key_Delete and self.level == 2:
+            db_struct.drop_field(main, self)
             return True
         return False
 
@@ -616,7 +672,7 @@ class DbPanel(FilePanel):
         """Запись — вручную, по одной таблице, только до конца сеанса (на диск не сохраняется)."""
         it = self.tree.currentItem()
         main = self.window()
-        if not it or it.data(0, ROLE_SORT) == ".." or it.data(0, ROLE_ISDIR):
+        if not it or it.data(0, ROLE_SORT) == ".." or _depth(it.data(0, ROLE_PATH)) != 2:
             main.statusBar().showMessage("Запись разрешается для отдельной таблицы — встань на неё", 4000)
             return
         if it.data(COL_DATE, ROLE_SORT) == "view":
@@ -640,14 +696,18 @@ class DbPanel(FilePanel):
         self._paint(it)
 
     def _headers(self, path):
-        if path == "/":
+        d = _depth(path)
+        if d == 0:
             return ["База", "Таблиц", "Размер", "Кодировка", "Комментарий"]
-        return ["Таблица", "≈ Строк", "Размер", "Тип", "Комментарий"]
+        if d == 1:
+            return ["Таблица", "≈ Строк", "Размер", "Тип", "Комментарий"]
+        return ["Поле", "Тип", "Размер", "NULL", "Комментарий"]
 
     def _is_hidden(self, e):
         return e.system                         # mysql, sys… — как .файлы: видны по Ctrl+H
 
     def _fetch(self, fs, path):
+        self._col_order = 1                     # поля структуры — в порядке таблицы (с 1: 0 ломает сравнение «or ""»)
         try:
             if not fs.ensure(path):             # сеанс открываем в GUI-потоке: может спросить пароль
                 return None
@@ -660,15 +720,17 @@ class DbPanel(FilePanel):
             return None
 
     def _make_item(self, e):
+        if _depth(e.path) == 3:
+            return self._make_column_item(e)
         icons = db_icons()
-        if e.is_dir:
+        if _depth(e.path) == 1:
             rows_txt = "" if e.rows is None else f"{e.rows:,}".replace(",", " ")
             shown = f"[{e.name}]"
         else:
             rows_txt = "—" if e.rows is None else ("" if e.exact else "≈ ") + f"{e.rows:,}".replace(",", " ")
             shown = e.name
         it = FileItem([shown, rows_txt, fmt_bytes(e.size), e.kind, e.comment])
-        it.setIcon(COL_NAME, icons["db"] if e.is_dir else icons["view" if e.kind == "view" else "table"])
+        it.setIcon(COL_NAME, icons["db"] if _depth(e.path) == 1 else icons["view" if e.kind == "view" else "table"])
         it.setData(0, ROLE_PATH, e.path)
         it.setData(0, ROLE_ISDIR, e.is_dir)
         it.setData(0, ROLE_WRITABLE, e.writable)
@@ -684,12 +746,44 @@ class DbPanel(FilePanel):
             it.setToolTip(COL_ATTR, e.comment)
         if e.writable:
             it.setToolTip(COL_NAME, "Запись разрешена на этот сеанс")
-        if e.is_dir or e.writable:              # базы и таблицы с разрешённой записью — жирным
+        if _depth(e.path) == 1 or e.writable:   # базы и таблицы с разрешённой записью — жирным
             f = QFont(self.tree.font())
             f.setBold(True)
             it.setFont(COL_NAME, f)
         it.setData(0, Qt.UserRole + 5, e.system)
         return it
+
+    def _make_column_item(self, e):
+        """Поле таблицы: имя (ключ — значком), тип, размер, NULL, комментарий."""
+        it = FileItem([e.name, e.kind, e.length, "да" if e.nullable else "", e.comment])
+        icons = db_icons()
+        if e.keys == "PRI":
+            it.setIcon(COL_NAME, icons["pk"])
+            it.setToolTip(COL_NAME, "первичный ключ")
+            f = QFont(self.tree.font())
+            f.setBold(True)
+            it.setFont(COL_NAME, f)
+        elif e.keys == "IDX":
+            it.setIcon(COL_NAME, icons["idx"])
+            it.setToolTip(COL_NAME, "входит в индекс")
+        else:
+            it.setIcon(COL_NAME, icons["field"])     # без значка имена съезжают относительно ключей
+        it.setData(0, ROLE_PATH, e.path)
+        it.setData(0, ROLE_ISDIR, False)
+        it.setData(0, ROLE_WRITABLE, False)
+        it.setData(0, Qt.UserRole + 5, False)
+        # порядок полей как в таблице — сортировка «по имени» ставит их по номеру
+        it.setData(COL_NAME, ROLE_SORT, self._col_order)
+        self._col_order += 1
+        it.setData(COL_EXT, ROLE_SORT, e.kind.lower())
+        it.setData(COL_SIZE, ROLE_SORT, e.length)
+        it.setData(COL_DATE, ROLE_SORT, 0 if e.nullable else 1)
+        it.setData(COL_ATTR, ROLE_SORT, e.comment.lower())
+        if e.comment:
+            it.setToolTip(COL_ATTR, e.comment)
+        return it
+
+    _col_order = 1
 
     def _paint(self, it):
         if it.data(0, ROLE_PATH) in self.marked:
@@ -710,11 +804,24 @@ class DbPanel(FilePanel):
         if item.data(0, ROLE_SORT) == "..":
             self.go_up()
         elif item.data(0, ROLE_ISDIR):
-            self.load(item.data(0, ROLE_PATH))
+            self.load(item.data(0, ROLE_PATH))     # база -> таблицы, таблица -> её структура
         else:
-            self.window().op_view()
+            db_struct.edit_field(self.window(), self)
 
     def update_status(self):
+        if self.level == 2:
+            n = sum(1 for i in range(self.tree.topLevelItemCount())
+                    if self.tree.topLevelItem(i).data(0, ROLE_SORT) != "..")
+            db, table = [p for p in self.path.split("/") if p]
+            if f"{db}.{table}" in self.fs.writable:
+                mode = "✎ изменение разрешено: Insert — поле, Enter — правка, Del — удалить, пробел+F4 — составной ключ"
+            else:
+                mode = "🔒 только просмотр (Insert на таблице в списке — разрешить изменения); F3 — данные, F1 — схема"
+            self.status.setText(f"полей: {n} — {mode}")
+            return
+        self._status_tables()
+
+    def _status_tables(self):
         n = size = rows = 0
         approx = False
         for i in range(self.tree.topLevelItemCount()):
@@ -724,7 +831,7 @@ class DbPanel(FilePanel):
             n += 1
             size += it.data(COL_SIZE, ROLE_SORT) if (it.data(COL_SIZE, ROLE_SORT) or -1) > 0 else 0
             r = it.data(COL_EXT, ROLE_SORT)
-            if not it.data(0, ROLE_ISDIR) and r is not None and r > 0:
+            if self.level == 1 and r is not None and r > 0:
                 rows += r
                 approx = approx or it.text(COL_EXT).startswith("≈")
         what = "баз" if self.path == "/" else "таблиц"
@@ -1055,7 +1162,11 @@ class MainWindow(QMainWindow):
         m.addAction("Настройки…", self.op_settings)
         mb.addMenu("Запуск")
         m = mb.addMenu("Справка")
-        m.addAction("О программе", lambda: QMessageBox.about(self, "TCLinux", "TCLinux — мокап, v0.1"))
+        m.addAction("О программе", lambda: QMessageBox.about(
+            self, f"О программе {APP_NAME}",
+            f"<b>{APP_NAME} {__version__}</b><br><br>Двухпанельный файловый менеджер для Linux "
+            "в духе Total Commander: локальные файлы, SFTP, базы данных MySQL/PostgreSQL.<br><br>"
+            "История версий — CHANGELOG.md."))
 
     def _build_toolbar(self):
         tb = QToolBar()
@@ -1258,6 +1369,13 @@ class MainWindow(QMainWindow):
 
     # ---------- F4 ----------
     def op_edit(self):
+        if scheme(self.active.fs) == "db":
+            if getattr(self.active, "level", 0) == 2:
+                db_struct.composite_key(self, self.active)   # F4 в структуре — составной ключ из помеченных
+            else:
+                self.statusBar().showMessage("F4 в панели базы — составной ключ: зайди в таблицу, "
+                                             "пометь поля пробелом и нажми F4", 5000)
+            return
         if not self.files_only("Редактирование"):
             return
         it = self.active.tree.currentItem()
@@ -1767,9 +1885,26 @@ class MainWindow(QMainWindow):
     def db_icons(self):
         return db_icons()
 
-    def _db_tables(self):
-        """Выбранные в панели базы таблицы: (база, таблица, ≈строк) — помеченные или под курсором."""
+    def _db_target(self):
+        """(база, таблица | None) для F3/F1: в структуре таблицы — сама таблица (на любом поле);
+        в списке — то, что под курсором. None — курсор на [..] или пусто."""
         a = self.active
+        if getattr(a, "level", 0) == 2:
+            db, table = [p for p in a.path.split("/") if p]
+            return db, table
+        it = a.tree.currentItem()
+        if not it or it.data(0, ROLE_SORT) == "..":
+            return None
+        parts = [p for p in it.data(0, ROLE_PATH).split("/") if p]
+        return parts[0], (parts[1] if len(parts) > 1 else None)
+
+    def _db_tables(self):
+        """Выбранные в панели базы таблицы: (база, таблица, ≈строк) — помеченные или под курсором.
+        В структуре таблицы — эта таблица."""
+        a = self.active
+        if getattr(a, "level", 0) == 2:
+            db, table = [p for p in a.path.split("/") if p]
+            return [(db, table, 0)]
         res = []
         for p in a.selected_paths():
             parts = [x for x in p.split("/") if x]
@@ -1788,12 +1923,11 @@ class MainWindow(QMainWindow):
         if scheme(a.fs) != "db":
             self.statusBar().showMessage("F1 — схема таблицы: встань на таблицу в панели базы (Ctrl+B)", 4000)
             return
-        it = a.tree.currentItem()
-        parts = [x for x in (it.data(0, ROLE_PATH) if it else "").split("/") if x]
-        if len(parts) != 2 or it.data(0, ROLE_SORT) == "..":
+        target = self._db_target()
+        if not target or not target[1]:
             self.statusBar().showMessage("F1 — встань на таблицу", 3000)
             return
-        db, table = parts
+        db, table = target
         try:
             if not a.fs.ensure(f"/{db}"):
                 return
@@ -1803,7 +1937,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "TCLinux", f"Не удалось прочитать схему:\n\n{e}")
             return
-        SchemaWindow(self, a.uri(it.data(0, ROLE_PATH)), info, self.settings["viewer_font_size"]).show()
+        SchemaWindow(self, a.fs.uri(f"/{db}/{table}"), info, self.settings["viewer_font_size"]).show()
 
     def op_db_export(self):
         """F5 из панели базы: выбранные таблицы -> CSV в каталог соседней (файловой) панели."""
@@ -1867,14 +2001,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"✔ Выгружено строк: {done:,} → {dst_fs.uri(dst_dir)}".replace(",", " "), 6000)
 
     def op_db_view(self):
-        """F3 в панели базы: на таблице — её данные; на базе — пустая консоль SQL к ней."""
+        """F3 в панели базы: на таблице (или в её структуре) — её данные; на базе — пустая консоль SQL."""
         a = self.active
-        it = a.tree.currentItem()
-        if not it or it.data(0, ROLE_SORT) == "..":
+        target = self._db_target()
+        if not target:
             return
-        parts = [p for p in it.data(0, ROLE_PATH).split("/") if p]
-        db = parts[0]
-        table = parts[1] if len(parts) > 1 else None
+        db, table = target
         try:
             if not a.fs.ensure(f"/{db}"):   # у PostgreSQL — сеанс к этой базе (может спросить пароль)
                 return
@@ -2083,7 +2215,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("TCLinux")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
     app.setDesktopFileName("tclinux")    # Wayland связывает окно с tclinux.desktop (иконка в доке)
     app.setWindowIcon(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tclinux.svg")))
     app.setQuitOnLastWindowClosed(False)   # иначе закрытие F3-окна при спрятанном главном завершит программу

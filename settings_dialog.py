@@ -83,6 +83,16 @@ class SettingsDialog(QDialog):
         lay.addWidget(g1)
         lay.addWidget(g0)
         lay.addWidget(g2)
+        g3 = QGroupBox("Базы данных")
+        l3 = QFormLayout(g3)
+        self.log_name = QLineEdit(settings.get("log_name", ""))
+        self.log_name.setPlaceholderText("например: Сергей Иванов")
+        l3.addRow("Подпись в журнале изменений:", self.log_name)
+        hint3 = QLabel("Пишется в журнал tclinux_ddl_log рядом с пользователем БД при каждом изменении структуры.")
+        hint3.setWordWrap(True)
+        hint3.setStyleSheet("color: gray;")
+        l3.addRow(hint3)
+        lay.addWidget(g3)
         lay.addStretch(1)
         lay.addWidget(buttons)
 
@@ -101,5 +111,6 @@ class SettingsDialog(QDialog):
             "viewer_font": self.vfont.currentFont().family(),
             "viewer_font_size": self.vsize.value(),
             "icons": self.icons.currentData(),
+            "log_name": self.log_name.text().strip(),
             "minimize_to_tray": self.tray.isChecked(),
         }

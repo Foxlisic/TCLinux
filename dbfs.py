@@ -1,8 +1,9 @@
 """База данных как «файловая система» для панели: db://<подключение>/<база>/<таблица>. Без Qt.
 
-  /             — список баз
-  /<база>       — таблицы и представления: ≈строк, размер, тип, комментарий
-  /<база>/<таб> — таблица (F3 откроет её на шаге 3)
+  /                   — список баз
+  /<база>             — таблицы и представления: ≈строк, размер, тип, комментарий
+  /<база>/<таб>       — структура таблицы: поля (тип, размер, NULL, комментарий, ключ)
+  /<база>/<таб>/<поле>— поле (Enter — правка; данные таблицы — F3)
 
 Только чтение. Методов записи у DbFS нет вовсе: базовый FS бросает NotImplementedError,
 поэтому даже по ошибке fileops (F5/F6/F7/F8) не сможет ничего изменить — упадёт, а не запишет.
@@ -37,6 +38,9 @@ class DbEntry:
     system: bool = False         # служебная база — прячется, как .файлы (Ctrl+H)
     writable: bool = False       # запись разрешена вручную на этот сеанс (шаг 4)
     mtime: float = 0.0
+    length: str = ""             # поле: размер из типа (64, 10,2)
+    nullable: bool = True        # поле: допускает NULL
+    keys: str = ""               # поле: PRI — первичный ключ, IDX — входит в другой индекс
 
     @property
     def mode(self):
@@ -99,14 +103,13 @@ class DbFS(FS):
 
     # ---------- навигация (то, что нужно панели и адресам) ----------
     def isdir(self, path):
-        return len(_parts(path)) <= 1
+        return len(_parts(path)) <= 2            # база и таблица — «каталоги», поле — «файл»
 
     def lexists(self, path):
-        return len(_parts(path)) <= 2
+        return len(_parts(path)) <= 3
 
     def existing_dir(self, path):
-        p = _parts(path)
-        return "/" + p[0] if p else "/"
+        return "/" + "/".join(_parts(path)[:2])
 
     def listdir(self, path):
         """Зовётся в рабочем потоке (run_bg); сеанс уже открыт через ensure()."""
@@ -115,7 +118,24 @@ class DbFS(FS):
             return self._list_dbs()
         if len(p) == 1:
             return self._list_tables(p[0])
-        raise NotADirectoryError(20, "это таблица, а не база", self.uri(path))
+        if len(p) == 2:
+            return self._list_columns(p[0], p[1])
+        raise NotADirectoryError(20, "это поле таблицы", self.uri(path))
+
+    def _list_columns(self, db, table):
+        from dbddl import split_type
+        info = self.describe(db, table)
+        pk = set(info["pk"])
+        # MySQL пишет индекс по префиксу как «name(10)» — для значка ключа это всё равно поле name
+        in_index = {c.split("(")[0] for ix in info["indexes"] if not ix["primary"] for c in ix["columns"]}
+        res = []
+        for c in info["columns"]:
+            base, length, suffix = split_type(c["type"])
+            res.append(DbEntry(c["name"], f"/{db}/{table}/{c['name']}", False,
+                               kind=(base + (" " + suffix if suffix else "")), comment=c["comment"],
+                               length=length, nullable=c["null"],
+                               keys="PRI" if c["name"] in pk else ("IDX" if c["name"] in in_index else "")))
+        return res
 
     # ---------- MySQL / MariaDB ----------
     def _list_dbs(self):
@@ -162,7 +182,7 @@ class DbFS(FS):
                 kind = kind.decode() if isinstance(kind, bytes) else kind
                 name = rel if schema == "public" else f"{schema}.{rel}"
                 est = _int(rows_est)
-                res.append(DbEntry(name, f"/{db}/{name}", False, kind=kinds.get(kind, kind),
+                res.append(DbEntry(name, f"/{db}/{name}", True, kind=kinds.get(kind, kind),
                                    rows=est if est is not None and est >= 0 else None,   # -1: ещё не анализировалась
                                    size=_int(size), comment=cm))
         else:
@@ -173,7 +193,7 @@ class DbFS(FS):
             res = []
             for name, ttype, engine, nrows, size, cm, ts in rows:
                 view = "VIEW" in str(ttype)
-                res.append(DbEntry(name, f"/{db}/{name}", False,
+                res.append(DbEntry(name, f"/{db}/{name}", True,
                                    kind="view" if view else (engine or "table"),
                                    rows=None if view else _int(nrows), size=None if view else _int(size),
                                    comment=cm or "", exact=engine in EXACT_ENGINES,
@@ -214,7 +234,14 @@ class DbFS(FS):
                 ddl = None
             columns = [dict(name=n, type=t, null=nl == "YES", default=df, key=k or "", extra=ex or "",
                             comment=cm or "") for n, t, nl, df, k, ex, cm in cols]
-            return dict(columns=columns, indexes=list(indexes.values()), pk=pk, ddl=ddl)
+            rows = size = None
+            try:
+                _, r = s.query("SELECT TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH FROM information_schema.TABLES "
+                               "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s", (db, table))
+                rows, size = (_int(r[0][0]), _int(r[0][1])) if r else (None, None)
+            except Exception:
+                pass
+            return dict(columns=columns, indexes=list(indexes.values()), pk=pk, ddl=ddl, rows=rows, size=size)
 
         ref = table_ref("postgres", table)
         _, cols = s.query(
@@ -225,16 +252,26 @@ class DbFS(FS):
         _, idx = s.query(
             "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid), "
             "ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
-            "      JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum ORDER BY k.ord) "
+            "      JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum ORDER BY k.ord), "
+            "con.conname "
             "FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam "
+            "LEFT JOIN pg_constraint con ON con.conindid = ix.indexrelid "
             "WHERE ix.indrelid = %s::regclass ORDER BY NOT ix.indisprimary, i.relname", (ref,))
-        indexes = [dict(name=n, columns=list(c or []), unique=bool(u), primary=bool(p), type=am or "", ddl=dd)
-                   for n, u, p, am, dd, c in idx]
+        # constraint — если индекс держит ограничение (PRIMARY KEY/UNIQUE): удалять его надо через DROP CONSTRAINT
+        indexes = [dict(name=n, columns=list(c or []), unique=bool(u), primary=bool(p), type=am or "", ddl=dd,
+                        constraint=con) for n, u, p, am, dd, c, con in idx]
         pk = next((ix["columns"] for ix in indexes if ix["primary"]), [])
         columns = [dict(name=n, type=t, null=bool(nl), default=df, key="PRI" if n in pk else "", extra="",
                         comment=cm or "") for n, t, nl, df, cm in cols]
         ddl = "\n".join(ix["ddl"] + ";" for ix in indexes) or None   # у PostgreSQL нет SHOW CREATE TABLE
-        return dict(columns=columns, indexes=indexes, pk=pk, ddl=ddl)
+        rows = size = None
+        try:
+            _, r = s.query("SELECT reltuples::bigint, pg_total_relation_size(%s::regclass) FROM pg_class "
+                           "WHERE oid = %s::regclass", (ref, ref))
+            rows, size = (_int(r[0][0]), _int(r[0][1])) if r else (None, None)
+        except Exception:
+            pass
+        return dict(columns=columns, indexes=indexes, pk=pk, ddl=ddl, rows=rows, size=size)
 
     # ---------- F5: таблица -> CSV ----------
     def export_csv(self, ui, db, table, dst_fs, dst, page=5000, total=None):
