@@ -1,0 +1,469 @@
+"""Git в панели: цветные метки статусов, ветка в заголовке и команды (F12).
+
+Здесь только интерфейс: какие команды есть, что спросить у пользователя, куда показать вывод.
+Всё, что касается git (командная строка, запуск, разбор, метки), — в gitcore.py (GIT.md §0).
+Qt импортируется внутри диалогов: без него работают и команды, и panel_status (удобно тестам).
+"""
+import posixpath
+
+from plugin_api import STATUS_TAGS, PluginError, shell_join
+
+from . import gitcore as gc
+
+_CACHE = gc.StatusCache()          # один git status на каталог (provider зовётся на каждый показ)
+
+
+# ------------------------------------------------------------------ общее для команд
+def _status_of(root):
+    """Разобранный status репозитория (или None): через кэш, чтобы не дёргать git дважды."""
+    return _CACHE.get(root)
+
+
+def _fail(res, what):
+    raise PluginError(f"{what}:\n\n{gc.err_text(res)}")
+
+
+def _repo_for(ctx, local_only=True):
+    """Корень репозитория для активной панели; если его нет — сообщение и None (GIT.md §4)."""
+    if ctx.kind == "archive" or ctx.kind == "db":
+        ctx.status("Git работает с обычными папками — не внутри архива или базы данных")
+        return None
+    if local_only and ctx.kind != "local":
+        ctx.status("Git работает только с локальными папками")
+        return None
+    root = gc.find_root(ctx.path)
+    if root is None:
+        ctx.status("Здесь нет git-репозитория")
+    return root
+
+
+def _selected(ctx, root):
+    """Выбранное (или файл под курсором) путями относительно корня репозитория (GIT.md §4)."""
+    out, parent = [], posixpath.dirname(ctx.path.rstrip("/"))
+    for p in ctx.selected:
+        if not p or p == ".." or p == parent:                 # «..» — это родительская папка
+            continue
+        rel = gc.rel_to_root(root, p)
+        if not rel or rel == "." or rel == ".git" or rel.startswith(".git/"):
+            continue
+        if rel not in out:
+            out.append(rel)
+    return out
+
+
+def _cursor(ctx, root):
+    """Файл под курсором относительно корня репозитория ('' — курсор на «..» или пусто)."""
+    p = ctx.current
+    if not p or p == ".." or p == posixpath.dirname(ctx.path.rstrip("/")):
+        return ""
+    rel = gc.rel_to_root(root, p)
+    return "" if rel in (".", ".git") or rel.startswith(".git/") else rel
+
+
+def _changed(ctx, root):
+    """Обновить панель и забыть кэш status после команды, которая что-то изменила."""
+    _CACHE.invalidate(root)
+    ctx.reload(both=True)
+
+
+# ------------------------------------------------------------------ команды
+def cmd_diff(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    sel = _selected(ctx, root)
+    base = ("diff", "--no-ext-diff", "--no-textconv")
+    st = _status_of(root)
+    if st is not None and st.initial:                 # коммитов ещё нет — сравниваем с индексом
+        parts = [gc.run_git(root, *base, "--cached", *(["--"] + sel if sel else [])),
+                 gc.run_git(root, *base, *(["--"] + sel if sel else []))]
+    else:
+        parts = [gc.run_git(root, *base, "HEAD", *(["--"] + sel if sel else []))]
+    if parts[0] is None:
+        _fail(None, "git diff")
+    if any(p.returncode for p in parts):
+        _fail(parts[0] if parts[0].returncode else parts[-1], "git diff")
+    text = "\n".join(gc.decode(p.stdout) for p in parts).strip()
+    if not text:
+        ctx.status("Изменений нет")
+        return
+    where = ", ".join(sel) if sel else posixpath.basename(root) or root
+    ctx.view_text(f"git diff — {where}", text, "diff")
+
+
+def cmd_add(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    sel = _selected(ctx, root)
+    if not sel:
+        ctx.status("Ничего не выбрано")
+        return
+    res = gc.run_git(root, "add", "--", *sel, readonly=False, timeout=gc.WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        _fail(res, "git add")
+    _changed(ctx, root)
+    ctx.status(f"Добавлено: {len(sel)}")
+
+
+def cmd_commit(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    st = _status_of(root)
+    if st is None:
+        ctx.status("Не удалось прочитать состояние репозитория")
+        return
+    rows = _commit_rows(st, False)
+    if st.initial and not rows:
+        ctx.status("Нечего коммитить: файлы не добавлены в индекс")
+        return
+    message = _commit_dialog(ctx, st, gc.hooks_note(root))
+    if message is None:
+        return
+    args = ["commit", "-F", "-"]
+    if message[1]:                                    # «сначала добавить все изменения»
+        args.insert(1, "-a")
+    body = message[0]
+    res = gc.run_git(root, *args, readonly=False,
+                     input=(body + "\n").encode("utf-8", "surrogateescape"), timeout=gc.WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        _fail(res, "git commit")
+    _changed(ctx, root)
+    short = gc.run_git(root, "rev-parse", "--short", "HEAD")
+    commit = (gc.decode(short.stdout).strip() if short is not None else "") or "?"
+    ctx.status(f"Коммит {commit}")
+
+
+def cmd_restore(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    sel = _selected(ctx, root)
+    if not sel:
+        ctx.status("Ничего не выбрано")
+        return
+    st = _status_of(root)
+    untracked = [e.path for e in (st.entries if st else ()) if e.tag == gc.UNTRACKED]
+
+    def outside(rel):                                 # untracked файл или папка с ними
+        return any(rel == u or rel.startswith(u + "/") or u.startswith(rel + "/") for u in untracked)
+
+    targets = [r for r in sel if not outside(r)]
+    skipped = [r for r in sel if outside(r)]
+    if not targets:
+        ctx.status("Нечего возвращать: эти файлы не отслеживаются git")
+        return
+    text = "Изменения в этих файлах будут потеряны:\n" + "\n".join(targets)
+    if skipped:
+        text += "\n\nФайлы, которые git не отслеживает, не трогаем (их нечем вернуть): " + ", ".join(skipped)
+    if not ctx.ask(text):
+        return
+    res = gc.run_git(root, "restore", "--worktree", "--source=HEAD", "--", *targets,
+                     readonly=False, timeout=gc.WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        _fail(res, "git restore")
+    _changed(ctx, root)
+    ctx.status(f"Вернуто содержимое HEAD: {len(targets)}")
+
+
+def cmd_branch(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    res = gc.run_git(root, "branch", "--format=%(refname:short)")
+    if res is None or res.returncode:
+        _fail(res, "git branch")
+    names = [n for n in gc.decode(res.stdout).split("\n") if n.strip()]
+    if not names:
+        ctx.status("В репозитории нет локальных веток")
+        return
+    st = _status_of(root)
+    current = "" if st is None or st.detached else st.branch
+    name = _branch_dialog(ctx, names, current)
+    if not name or name == current:
+        return
+    res = gc.run_git(root, "switch", name, readonly=False, timeout=gc.WRITE_TIMEOUT)
+    if res is None or res.returncode:                   # ошибку git показываем как есть
+        _fail(res, "git switch")
+    _changed(ctx, root)
+    ctx.status(f"Ветка: {name}")
+
+
+def cmd_log(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    rel = _cursor(ctx, root)
+    args = ["log", "--no-ext-diff", "--no-textconv", "--date=short",
+            "--format=%h %ad %an  %s", "-n", "300"]
+    if rel:
+        args += ["--", rel]
+    res = gc.run_git(root, *args)
+    if res is None or res.returncode:
+        _fail(res, "git log")
+    text = gc.decode(res.stdout).rstrip()
+    if not text:
+        ctx.status("История пуста")
+        return
+    ctx.view_text(f"git log — {rel or (posixpath.basename(root) or root)}", text)
+
+
+def cmd_pull(ctx):
+    if not _remote_ok(ctx):
+        return
+    ctx.run_in_terminal(shell_join(["git", "pull", "--ff-only"]))
+    ctx.status("Запущено: git pull --ff-only")
+
+
+def cmd_push(ctx):
+    if not _remote_ok(ctx):
+        return
+    ctx.run_in_terminal(shell_join(["git", "push"]))
+    ctx.status("Запущено: git push")
+
+
+def _remote_ok(ctx):
+    """pull/push работают и на SFTP (git там же, на сервере): только архив и базы данных — нет."""
+    if ctx.kind in ("archive", "db"):
+        ctx.status("Git работает с обычными папками — не внутри архива или базы данных")
+        return False
+    if ctx.kind == "local" and gc.find_root(ctx.path) is None:
+        ctx.status("Здесь нет git-репозитория")
+        return False
+    return True
+
+
+def cmd_choose(ctx):
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    st = _status_of(root)
+    branch = "detached" if st is None or st.detached else st.branch
+    titles = [t for _, t, _ in _COMMANDS]
+    last = ctx.get("last_command", "")
+    chosen = _choose_dialog(ctx, f"Git — {branch}", titles, last)
+    if not chosen:
+        return
+    ctx.set("last_command", chosen)
+    for cid, title, fn in _COMMANDS:
+        if title == chosen:
+            fn(ctx)
+            return
+
+
+# ------------------------------------------------------------------ что попадёт в коммит
+def _commit_rows(st, all_changes):
+    """Список (путь, что с ним) для диалога коммита (GIT.md §4)."""
+    rows = []
+    for e in st.entries:
+        if e.tag in (gc.UNTRACKED, gc.IGNORED):
+            continue                                    # -a их не берёт, add мы уже сделали
+        if e.tag == gc.CONFLICT:
+            rows.append((e.path, STATUS_TAGS[gc.CONFLICT]))
+        elif all_changes or e.staged:
+            rows.append((e.path, STATUS_TAGS[e.tag]))
+    return rows
+
+
+# ------------------------------------------------------------------ диалоги (Qt подгружается здесь)
+def _plain(title):
+    """Заголовок без '&': сам символ не показываем, буква остаётся."""
+    return title.replace("&&", "\x00").replace("&", "").replace("\x00", "&")
+
+
+def _mnemonic_pos(title):
+    """Позиция мнемонической буквы в тексте без '&' (GIT.md §4: подчёркнутая буква)."""
+    t, out, pos, i = title.replace("&&", "\x00"), "", None, 0
+    while i < len(t):
+        c = t[i]
+        if c == "&" and i + 1 < len(t) and t[i + 1].isalnum():
+            if pos is None:
+                pos = len(out)
+            out += t[i + 1]
+            i += 2
+            continue
+        out += c
+        i += 1
+    return pos
+
+
+def _mnemonic_delegate(lst):
+    """Делегат QListWidget: рисуем строку и подчёркиваем мнемоническую букву."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QFontMetrics, QPalette
+    from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem, QStyledItemDelegate
+
+    class MnemonicDelegate(QStyledItemDelegate):
+        def paint(self, painter, option, index):
+            raw = index.data(Qt.UserRole) or index.data(Qt.DisplayRole) or ""
+            text, pos = _plain(raw), _mnemonic_pos(raw)
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            opt.text = ""
+            style = (opt.widget or QApplication.instance()).style()
+            style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+            rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget)
+            if rect.isNull() or not text:
+                return
+            font = opt.font
+            painter.save()
+            painter.setFont(font)
+            selected = bool(opt.state & QStyle.State_Selected)
+            group = opt.palette.currentColorGroup()
+            color = opt.palette.color(group, QPalette.HighlightedText if selected else QPalette.Text)
+            painter.setPen(color)
+            fm = QFontMetrics(font)
+            x = rect.left()
+            baseline = rect.center().y() + (fm.ascent() - fm.descent()) // 2
+            for i, ch in enumerate(text):
+                adv = fm.horizontalAdvance(ch)
+                painter.drawText(x, baseline, ch)
+                if i == pos:
+                    painter.drawLine(x, baseline + fm.descent(), x + max(adv - 1, 1), baseline + fm.descent())
+                x += adv
+            painter.restore()
+
+    return MnemonicDelegate(lst)
+
+
+def _choose_dialog(ctx, title, titles, last):
+    """Небольшой выбор команд: Enter — выполнить выбранную, Esc — закрыть (GIT.md §4)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QVBoxLayout
+
+    dlg = QDialog(ctx.window)
+    dlg.setWindowTitle(title)
+    dlg.resize(320, 300)
+    lay = QVBoxLayout(dlg)
+    lst = QListWidget()
+    lst.setItemDelegate(_mnemonic_delegate(lst))
+    row = 0
+    for i, t in enumerate(titles):
+        item = QListWidgetItem(_plain(t))
+        item.setData(Qt.UserRole, t)
+        lst.addItem(item)
+        if t == last:
+            row = i
+    lst.setCurrentRow(row)
+    lst.itemActivated.connect(lambda _item: dlg.accept())
+    chosen = {"t": None}
+    chosen["t"] = lst.currentItem().data(Qt.UserRole) if lst.currentItem() else None
+    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    bb.button(QDialogButtonBox.Ok).setText("Выполнить")
+    bb.button(QDialogButtonBox.Ok).setDefault(True)
+    bb.accepted.connect(lambda: chosen.__setitem__(
+        "t", lst.currentItem().data(Qt.UserRole) if lst.currentItem() else None))
+    bb.rejected.connect(dlg.reject)
+    lay.addWidget(lst)
+    lay.addWidget(bb)
+    if dlg.exec() != QDialog.Accepted:
+        return None
+    item = lst.currentItem()
+    return chosen["t"] or (item.data(Qt.UserRole) if item else None)
+
+
+def _commit_dialog(ctx, st, hook_note):
+    """Диалог коммита: сообщение, «добавить все изменения (-a)», что попадёт в коммит, хуки."""
+    from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QLabel, QListWidget,
+                                   QPlainTextEdit, QVBoxLayout)
+
+    dlg = QDialog(ctx.window)
+    dlg.setWindowTitle("Коммит")
+    dlg.resize(520, 460)
+    lay = QVBoxLayout(dlg)
+
+    msg = QPlainTextEdit()
+    msg.setPlaceholderText("Сообщение коммита")
+    msg.setMinimumHeight(110)
+    lay.addWidget(msg)
+
+    all_cb = QCheckBox("Сначала добавить все изменения (-a)")
+    lay.addWidget(all_cb)
+
+    lay.addWidget(QLabel("Попадёт в коммит:"))
+    lst = QListWidget()
+    lst.setMaximumHeight(150)
+    lay.addWidget(lst)
+
+    def fill(_=None):
+        lst.clear()
+        for path, what in _commit_rows(st, all_cb.isChecked()):
+            lst.addItem(f"{path}  —  {what}")
+        if not lst.count():
+            lst.addItem("—")
+
+    all_cb.toggled.connect(fill)
+    fill()
+
+    if hook_note:
+        lay.addWidget(QLabel(hook_note))
+
+    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    ok = bb.button(QDialogButtonBox.Ok)
+    ok.setText("Коммит")
+    ok.setDefault(True)
+    ok.setEnabled(False)
+    msg.textChanged.connect(lambda: ok.setEnabled(bool(msg.toPlainText().strip())))
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    lay.addWidget(bb)
+
+    if dlg.exec() != QDialog.Accepted:
+        return None
+    text = msg.toPlainText().strip()
+    return (text, all_cb.isChecked()) if text else None
+
+
+def _branch_dialog(ctx, names, current):
+    """Диалог веток: список локальных, текущая выбрана, Enter — переключить (GIT.md §4)."""
+    from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QVBoxLayout
+
+    dlg = QDialog(ctx.window)
+    dlg.setWindowTitle("Ветка")
+    dlg.resize(320, 300)
+    lay = QVBoxLayout(dlg)
+    lst = QListWidget()
+    row = 0
+    for i, name in enumerate(names):
+        lst.addItem(name)
+        if name == current:
+            row = i
+    lst.setCurrentRow(row)
+    lst.itemActivated.connect(lambda _item: dlg.accept())
+    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    bb.button(QDialogButtonBox.Ok).setText("Переключить")
+    bb.button(QDialogButtonBox.Ok).setDefault(True)
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    lay.addWidget(lst)
+    lay.addWidget(bb)
+    if dlg.exec() != QDialog.Accepted:
+        return None
+    item = lst.currentItem()
+    return item.text() if item else None
+
+
+# ------------------------------------------------------------------ регистрация
+_COMMANDS = [
+    ("diff", "&Изменения (diff)", cmd_diff),
+    ("add", "&Добавить в индекс", cmd_add),
+    ("commit", "&Коммит…", cmd_commit),
+    ("restore", "&Вернуть файлы…", cmd_restore),
+    ("branch", "&Ветка…", cmd_branch),
+    ("log", "&Журнал", cmd_log),
+    ("pull", "&Получить (pull)", cmd_pull),
+    ("push", "&Отправить (push)", cmd_push),
+]
+
+
+def _panel_status(path):
+    """Ответ для api.panel_status: None вне репозитория (GIT.md §3)."""
+    return gc.compute_for(path, _CACHE)
+
+
+def register(api):
+    for cid, title, fn in _COMMANDS:
+        api.command(cid, title, fn, where="files")
+    api.command("git", "Git…", cmd_choose, key="F12", where="files")
+    api.panel_status(_panel_status)
