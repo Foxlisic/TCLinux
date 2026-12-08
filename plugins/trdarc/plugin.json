@@ -1,0 +1,8 @@
+{
+  "id": "trdarc",
+  "name": "Образы TR-DOS",
+  "version": "1.0.0",
+  "api": 2,
+  "description": "Enter по образу диска ZX Spectrum (.trd, .scl) — внутрь, как в папку: только чтение, F3 — просмотр, F5 — скопировать наружу",
+  "author": "TCLinux"
+}
