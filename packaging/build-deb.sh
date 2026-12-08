@@ -29,9 +29,12 @@ DOC="$PKG/usr/share/doc/tclinux"
 mkdir -p "$APP" "$DOC" "$PKG/usr/bin" "$PKG/usr/share/applications" \
          "$PKG/usr/share/icons/hicolor/scalable/apps" "$PKG/DEBIAN"
 
-install -m 0644 "$ROOT"/*.py "$ROOT"/tclinux.svg "$ROOT"/README.md "$ROOT"/requirements.txt "$APP/"
+install -m 0644 "$ROOT"/*.py "$ROOT"/tclinux.svg "$ROOT"/README.md "$ROOT"/PLUGIN.md "$ROOT"/requirements.txt "$APP/"
+cp -r "$ROOT/plugins" "$APP/"                        # встроенные плагины
+find "$APP/plugins" -name __pycache__ -prune -exec rm -rf {} +
+find "$APP/plugins" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
 install -m 0644 "$ROOT"/tclinux.svg "$PKG/usr/share/icons/hicolor/scalable/apps/tclinux.svg"
-install -m 0644 "$ROOT"/README.md "$DOC/"
+install -m 0644 "$ROOT"/README.md "$ROOT"/PLUGIN.md "$DOC/"
 gzip -9n < "$ROOT/CHANGELOG.md" > "$DOC/changelog.gz"
 cat > "$DOC/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
@@ -75,7 +78,7 @@ EOF
 cat > "$PKG/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-rm -rf /usr/share/tclinux/__pycache__
+find /usr/share/tclinux -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/prerm"
 

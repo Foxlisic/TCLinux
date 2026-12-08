@@ -1,0 +1,274 @@
+"""Загрузка плагинов, меню «Плагины», окно управления. Публичный API — plugin_api.py, описание — PLUGIN.md.
+
+Где ищем: <программа>/plugins/<id>/ (встроенные — включены по умолчанию) и
+~/.local/share/tclinux/plugins/<id>/ (свои — ВЫКЛЮЧЕНЫ, пока не включить в «Плагины…»:
+плагин — это код с полными правами пользователя, включать надо осознанно).
+
+Плагин падает — команда/плагин сообщает об ошибке, программа живёт дальше.
+"""
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import traceback
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+                               QVBoxLayout)
+
+import plugin_api
+from bg import run_bg
+from plugin_api import API_VERSION, RESERVED_KEYS, Context, PluginAPI, format_error, hold_script
+from settings import ssh_shell_command, terminal_command
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BUILTIN_DIR = os.path.join(APP_DIR, "plugins")
+USER_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                        "tclinux", "plugins")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+
+
+class Plugin:
+    def __init__(self, folder, builtin):
+        self.folder, self.builtin = folder, builtin
+        self.id = os.path.basename(folder)
+        self.meta, self.error, self.commands, self.loaded = {}, "", [], False
+
+    @property
+    def name(self):
+        return self.meta.get("name") or self.id
+
+
+def read_manifest(folder) -> dict:
+    """plugin.json → dict; ошибки — ValueError с понятным текстом."""
+    pid = os.path.basename(folder)
+    if not ID_RE.match(pid):
+        raise ValueError(f"имя папки «{pid}»: только a-z, 0-9, _ и -")
+    try:
+        with open(os.path.join(folder, "plugin.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        raise ValueError("нет plugin.json") from None
+    except json.JSONDecodeError as e:
+        raise ValueError(f"plugin.json: {e}") from None
+    if not isinstance(meta, dict):
+        raise ValueError("plugin.json: ожидался объект {…}")
+    if meta.get("id", pid) != pid:
+        raise ValueError(f"plugin.json: id «{meta.get('id')}» не совпадает с именем папки «{pid}»")
+    api = meta.get("api")
+    if not isinstance(api, int) or api < 1:
+        raise ValueError("plugin.json: нужно поле \"api\": 1")
+    if api > API_VERSION:
+        raise ValueError(f"плагин для API {api}, а программа поддерживает {API_VERSION} — обнови TCLinux")
+    if not os.path.isfile(os.path.join(folder, "__init__.py")):
+        raise ValueError("нет __init__.py")
+    return meta
+
+
+def discover(dirs=None) -> list[Plugin]:
+    """Все плагины: встроенные, потом свои (свой с тем же id перекрывает встроенный)."""
+    found = {}
+    for base, builtin in dirs or ((BUILTIN_DIR, True), (USER_DIR, False)):
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            folder = os.path.join(base, name)
+            if not os.path.isdir(folder) or name.startswith((".", "_")):
+                continue
+            p = Plugin(folder, builtin)
+            try:
+                p.meta = read_manifest(folder)
+            except ValueError as e:
+                p.error = str(e)
+            found[p.id] = p
+    return list(found.values())
+
+
+def import_plugin(p: Plugin):
+    """Импорт как пакета tclinux_plugin_<id> — внутри работают относительные импорты (from . import x)."""
+    modname = f"tclinux_plugin_{p.id.replace('-', '_')}"
+    for k in [k for k in sys.modules if k == modname or k.startswith(modname + ".")]:
+        del sys.modules[k]                 # перезагрузка после правки / повторного включения
+    spec = importlib.util.spec_from_file_location(modname, os.path.join(p.folder, "__init__.py"),
+                                                  submodule_search_locations=[p.folder])
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[modname] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(modname, None)
+        raise
+    if not callable(getattr(mod, "register", None)):
+        raise ValueError("в __init__.py нет функции register(api)")
+    return mod
+
+
+class Host:
+    """То, что Context может попросить у программы. Тонкий слой над MainWindow."""
+
+    def __init__(self, main):
+        self.main = main
+        self.window = main
+
+    def active_panel(self):
+        return self.main.active
+
+    def other_panel(self):
+        return self.main.other()
+
+    def run_bg(self, title, fn):
+        return run_bg(self.main, title, lambda ui: fn(), delay=0.3)
+
+    def message(self, kind, text):
+        if kind == "ask":
+            return QMessageBox.question(self.main, "TCLinux", text) == QMessageBox.Yes
+        (QMessageBox.information if kind == "info" else QMessageBox.warning)(self.main, "TCLinux", text)
+        return None
+
+    def status(self, text, ms):
+        self.main.statusBar().showMessage(text, ms)
+
+    def run_in_terminal(self, fs, cwd, command, hold):
+        script = hold_script(command, cwd) if hold else f"cd {shlex.quote(cwd)} && {command}"
+        if fs.local:
+            cmd, where = terminal_command(self.main.settings, ["sh", "-c", script]), cwd
+        else:
+            ssh = ssh_shell_command(fs.alias, cwd)[:-1]           # ssh -t [-p] host — без своей оболочки
+            cmd, where = terminal_command(self.main.settings, ssh + [script]), os.path.expanduser("~")
+        subprocess.Popen(cmd, cwd=where, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class PluginManager:
+    def __init__(self, main, menu):
+        self.main = main
+        self.host = Host(main)
+        self.plugins: list[Plugin] = []
+        self.actions: list[QAction] = []
+        self.menu = menu                                    # «Плагины» в главном меню
+
+    # ---------- состояние ----------
+    def enabled(self, p: Plugin) -> bool:
+        state = self.main.settings.get("plugins", {}).get(p.id)
+        return p.builtin if state is None else bool(state)
+
+    def set_enabled(self, p: Plugin, on: bool):
+        self.main.settings.setdefault("plugins", {})[p.id] = bool(on)
+        self.main.save_settings()
+
+    def store(self, pid) -> dict:
+        data = self.main.settings.setdefault("plugin_data", {})
+        if not isinstance(data.get(pid), dict):
+            data[pid] = {}
+        return data[pid]
+
+    # ---------- загрузка ----------
+    def load_all(self):
+        for a in self.actions:
+            self.main.removeAction(a)
+        self.actions.clear()
+        self.menu.clear()
+        self.plugins = discover()
+        taken = {}                                         # клавиша -> кто занял
+        for p in self.plugins:
+            if p.error or not self.enabled(p):
+                continue
+            api = PluginAPI(p.id, self.store(p.id))
+            try:
+                import_plugin(p).register(api)
+                p.loaded = True
+            except BaseException as e:                      # noqa: BLE001 — чужой код, что угодно
+                p.error = "ошибка при загрузке: " + format_error(e)
+                traceback.print_exc()
+                continue
+            p.commands = api.commands
+            for c in api.commands:
+                self._add(p, c, taken)
+        self.menu.addSeparator()
+        self.menu.addAction("Управление &плагинами…", self.dialog)
+
+    def _add(self, p, c, taken):
+        a = QAction(c.title, self.main)
+        a.triggered.connect(lambda _=False, c=c: self.run(c))
+        if c.key:
+            seq = QKeySequence(c.key)
+            norm = seq.toString()
+            alt_letter = re.fullmatch(r"Alt\+\w", norm) is not None      # Alt+буква — навигация по меню
+            if seq.isEmpty() or norm in RESERVED_KEYS or c.key in RESERVED_KEYS or alt_letter:
+                p.error = f"клавиша {c.key} занята программой — команда «{c.title}» без клавиши"
+            elif norm in taken:
+                p.error = f"клавиша {c.key} уже у плагина «{taken[norm]}» — команда «{c.title}» без клавиши"
+            else:
+                taken[norm] = p.name
+                a.setShortcut(seq)
+                self.main.addAction(a)                      # клавиша работает в любом месте окна
+        self.menu.addAction(a)
+        self.actions.append(a)
+
+    def run(self, c):
+        p = self.main.active
+        if c.where == "files" and getattr(p.fs, "scheme", "") == "db":
+            self.main.statusBar().showMessage(f"«{c.title.replace('&', '')}» — только в файловой панели", 5000)
+            return
+        try:
+            ctx = Context(self.host, self.store(c.plugin_id), self.main.save_settings)
+            c.fn(ctx)
+        except plugin_api.PluginError as e:
+            QMessageBox.warning(self.main, c.title.replace("&", ""), str(e))
+        except Exception as e:                              # noqa: BLE001
+            traceback.print_exc()
+            QMessageBox.warning(self.main, "Ошибка плагина",
+                                f"Плагин «{c.plugin_id}», команда «{c.title.replace('&', '')}»:\n\n{format_error(e)}")
+
+    # ---------- окно «Плагины» ----------
+    def dialog(self):
+        d = QDialog(self.main)
+        d.setWindowTitle("Плагины")
+        d.resize(620, 420)
+        lay = QVBoxLayout(d)
+        lay.addWidget(QLabel(f"Встроенные: {BUILTIN_DIR}\nСвои: {USER_DIR}\n"
+                             "Свои плагины по умолчанию выключены: плагин — это код с правами твоего пользователя."))
+        lst = QListWidget()
+        for p in self.plugins:
+            src = "встроенный" if p.builtin else "свой"
+            ver = p.meta.get("version", "")
+            text = f"{p.name} {ver} — {src}"
+            if p.meta.get("description"):
+                text += f"\n    {p.meta['description']}"
+            if p.commands:
+                text += "\n    " + "; ".join(c.title.replace("&", "") + (f" [{c.key}]" if c.key else "")
+                                             for c in p.commands)
+            if p.error:
+                text += f"\n    ⚠ {p.error}"
+            it = QListWidgetItem(text)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if self.enabled(p) else Qt.Unchecked)
+            it.setData(Qt.UserRole, p.id)
+            lst.addItem(it)
+        if not self.plugins:
+            lst.addItem("Плагинов нет")
+        lay.addWidget(lst, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        lay.addWidget(bb)
+        if d.exec() != QDialog.Accepted:
+            return
+        by_id = {p.id: p for p in self.plugins}
+        for i in range(lst.count()):
+            it = lst.item(i)
+            pid = it.data(Qt.UserRole)
+            if pid in by_id and (it.checkState() == Qt.Checked) != self.enabled(by_id[pid]):
+                p = by_id[pid]
+                if it.checkState() == Qt.Checked and not p.builtin and not QMessageBox.question(
+                        self.main, "Включить плагин",
+                        f"Включить «{p.name}»?\n\n{p.folder}\n\nПлагин выполняется с правами твоего "
+                        "пользователя: может читать и менять файлы. Включай только то, чему доверяешь.") \
+                        == QMessageBox.Yes:
+                    continue
+                self.set_enabled(p, it.checkState() == Qt.Checked)
+        self.load_all()                                     # применяем сразу, без перезапуска

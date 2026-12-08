@@ -34,6 +34,7 @@ from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
 import menukeys
+import plugins
 import theme
 from theme import C
 from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh_shell_command,
@@ -1049,6 +1050,8 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_toolbar()
+        self.plugins = plugins.PluginManager(self, self.plugins_menu)
+        self.plugins.load_all()
 
         self.active = None
         self.a_hidden.blockSignals(True)   # панели загрузятся сразу с нужным режимом
@@ -1177,6 +1180,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("К&онфигурация")
         add(m, "&Настройки…", self.op_settings)
         mb.addMenu("&Запуск").setEnabled(False)
+        self.plugins_menu = mb.addMenu("&Плагины")     # наполняет PluginManager
         m = mb.addMenu("Спр&авка")
         add(m, "&О программе", lambda: QMessageBox.about(
             self, f"О программе {APP_NAME}",

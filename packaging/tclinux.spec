@@ -42,7 +42,9 @@ read-only-by-default MySQL/PostgreSQL browsing with a DDL change journal.
 
 %install
 install -d %{buildroot}%{appdir}
-install -m 0644 *.py tclinux.svg README.md CHANGELOG.md requirements.txt %{buildroot}%{appdir}/
+install -m 0644 *.py tclinux.svg README.md CHANGELOG.md PLUGIN.md requirements.txt %{buildroot}%{appdir}/
+cp -r plugins %{buildroot}%{appdir}/          # встроенные плагины
+find %{buildroot}%{appdir}/plugins -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
 # tclinux.py — модуль, запускается через /usr/bin/tclinux; без +x rpm не трогает его shebang
 # байткод под python3 сборочной системы (на Fedora — тот же, что у пользователя)
 %{python3} -m compileall -q -d %{appdir} %{buildroot}%{appdir}

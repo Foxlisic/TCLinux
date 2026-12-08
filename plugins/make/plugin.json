@@ -1,0 +1,8 @@
+{
+  "id": "make",
+  "name": "Make",
+  "version": "1.0.0",
+  "api": 1,
+  "description": "F9 — запустить make в каталоге панели: выбор цели и аргументов",
+  "author": "TCLinux"
+}

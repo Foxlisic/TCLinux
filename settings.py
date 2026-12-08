@@ -31,7 +31,9 @@ DEFAULTS = {
     "theme": "system",               # оформление: system — как в системе, light, dark
     "icons": "theme",                # theme — системная тема, badges — цветные метки
     "window": {"maximized": False, "width": 1100, "height": 700},
-    "bookmarks": [],                 # [{"name": ..., "path": ...}]
+    "bookmarks": [],
+    "plugins": {},                   # {id: включён ли} — нет записи: встроенный включён, свой выключен
+    "plugin_data": {},               # {id: {…}} — настройки плагинов (Context.get/set)                 # [{"name": ..., "path": ...}]
     # вкладки: name "" — имя берётся из каталога и меняется вместе с ним
     "tabs": {"left": [], "right": [], "left_current": 0, "right_current": 0},
 }
@@ -64,7 +66,11 @@ class Settings(dict):
             return
         for k, default in DEFAULTS.items():
             v = data.get(k)
-            if isinstance(default, dict) and isinstance(v, dict):
+            if k == "plugins" and isinstance(v, dict):          # свободные словари: ключи — id плагинов
+                self[k] = {str(i): bool(on) for i, on in v.items() if isinstance(on, bool)}
+            elif k == "plugin_data" and isinstance(v, dict):
+                self[k] = {str(i): d for i, d in v.items() if isinstance(d, dict)}
+            elif isinstance(default, dict) and isinstance(v, dict):
                 for kk, dd in default.items():
                     if type(v.get(kk)) is type(dd):
                         self[k][kk] = v[kk]
