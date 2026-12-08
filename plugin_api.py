@@ -10,7 +10,9 @@ disk or SFTP, run a command in a terminal, ask the user, remember settings).
 Deliberately absent: writing to databases, passwords and secrets, direct access to the main window.
 
 API history: 1 — commands, Context. 2 — archives as folders (api.archive), «open file» hooks
-(api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). Plugins written for 1 still load.
+(api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). 3 — marks on panel items and
+a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True).
+Plugins written for older versions still load.
 """
 import posixpath
 import shlex
@@ -18,7 +20,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 2
+API_VERSION = 3
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -82,6 +84,36 @@ class OpenHook:
         self.plugin_id, self.suffixes, self.fn = plugin_id, suffixes, fn
 
 
+# [API 3] marks a panel_status provider may put on items; the program picks theme colors for them
+STATUS_TAGS = {
+    "modified": "изменён",
+    "added": "добавлен",
+    "renamed": "переименован",
+    "untracked": "не отслеживается",
+    "conflict": "конфликт",
+    "ignored": "игнорируется",
+    "changed_inside": "внутри есть изменения",
+}
+
+
+class PanelStatus:
+    """[API 3] Result of a panel_status provider for one directory.
+
+    marks  — {item name in this directory: tag}, tag ∈ STATUS_TAGS; unknown tags are ignored
+    header — short text shown after the path in the panel header ("main ↑2"), "" — nothing
+    """
+    __slots__ = ("marks", "header")
+
+    def __init__(self, marks=None, header: str = ""):
+        self.marks = dict(marks or {})
+        self.header = str(header or "")
+
+
+class StatusProvider:
+    def __init__(self, plugin_id, fn):
+        self.plugin_id, self.fn = plugin_id, fn
+
+
 class Command:
     def __init__(self, plugin_id, cid, title, fn, key, where):
         self.plugin_id, self.id, self.title, self.fn, self.key, self.where = plugin_id, cid, title, fn, key, where
@@ -97,6 +129,7 @@ class PluginAPI:
         self.commands: list[Command] = []
         self.archives: list[ArchiveFormat] = []
         self.open_hooks: list[OpenHook] = []
+        self.status_providers: list[StatusProvider] = []
         self._store = store
 
     def command(self, id: str, title: str, run, key: str | None = None, where: str = "files"):
@@ -146,6 +179,19 @@ class PluginAPI:
         if not callable(run):
             raise TypeError("run must be callable")
         self.open_hooks.append(OpenHook(self.plugin_id, _suffixes(suffixes, "on_open"), run))
+
+    def panel_status(self, compute):
+        """[API 3] Marks on items of local panels (colors + tooltip) and a note in the header.
+
+        compute(path: str) -> PanelStatus | None — called in a WORKER THREAD every time a local
+        panel shows a directory (open, reload, after F5/F6/F8, after changes on disk); path is a
+        local directory. Return None when the directory is not yours (e.g. not a git repo).
+        Must be fast (well under a second), must not touch Qt, must not change anything on disk.
+        Results that arrive after the user has left the directory are dropped by the program.
+        """
+        if not callable(compute):
+            raise TypeError("compute must be callable")
+        self.status_providers.append(StatusProvider(self.plugin_id, compute))
 
     # settings of the plugin (JSON-serializable values), kept in the TCLinux config
     def get(self, name, default=None):
@@ -236,9 +282,16 @@ class Context:
         p.begin(title, total), p.progress(label, done, total), p.cancelled; «Отмена» → Cancelled."""
         return self._h.run_bg(title, fn, progress)
 
-    def reload(self):
-        """Re-read the active panel (after your command changed files)."""
+    def reload(self, both: bool = False):
+        """Re-read the active panel (after your command changed files); [API 3] both=True — both panels."""
         self._h.active_panel().reload()
+        if both:
+            self._h.other_panel().reload()
+
+    def view_text(self, title: str, text: str, lang: str = ""):
+        """[API 3] Show text in the program's viewer (F3 window): command output, a diff, a log.
+        lang — file extension for highlighting: "diff", "json", "py", … ("" — plain text)."""
+        self._h.view_text(title, text, lang)
 
     # ---------- talking to the user ----------
     def info(self, text: str):

@@ -131,6 +131,7 @@ ROLE_PATH = Qt.UserRole
 ROLE_ISDIR = Qt.UserRole + 1
 ROLE_SORT = Qt.UserRole + 2
 ROLE_WRITABLE = Qt.UserRole + 3
+ROLE_STATUS = Qt.UserRole + 20          # пометка от плагина (panel_status): "modified", "untracked"…
 
 
 def human_size(n: int) -> str:
@@ -193,8 +194,15 @@ class PathEdit(QLineEdit):
         self.setFocusPolicy(Qt.ClickFocus)
         self.returnPressed.connect(self._commit)
 
+    def show_path(self):
+        """Путь панели + заметка плагина («main ↑2») — только для показа, не для правки."""
+        note = getattr(self.panel, "status_note", "")
+        self.setText(self.panel.uri() + (f"   ⎇ {note}" if note else ""))
+        self.setCursorPosition(0)
+
     def start_edit(self):
         self.editing = True
+        self.setText(self.panel.uri())             # править — только путь, без заметки
         self.setReadOnly(False)
         self.panel._update_header()
         self.setFocus()
@@ -205,8 +213,7 @@ class PathEdit(QLineEdit):
             return
         self.editing = False
         self.setReadOnly(True)
-        self.setText(self.panel.uri())
-        self.setCursorPosition(0)
+        self.show_path()
         self.panel._update_header()
         if back_to_list:
             self.panel.tree.setFocus()
@@ -338,13 +345,16 @@ class FilePanel(QFrame):
 
         self.tree.setSortingEnabled(True)
         self._select_name(select, row)
+        self.status_note = ""
         if not self.header.editing:
-            self.header.setText(self.uri())
-            self.header.setCursorPosition(0)
+            self.header.show_path()
         self._update_header()                 # могли перейти с диска на сервер и обратно
         self._fit_columns()
         self.update_status()
         self.path_changed.emit(self.uri())
+        w = self.window()
+        if getattr(w, "plugins", None) is not None and scheme(self.fs) != "db":
+            w.plugins.request_status(self)    # пометки плагинов (git…) — в фоне, придут позже
 
     # --- части load(), которые панель базы переопределяет ---
     HEADERS = ["Имя", "Тип", "Размер", "Дата", "Атрибуты"]
@@ -508,14 +518,34 @@ class FilePanel(QFrame):
 
     def _paint(self, it):
         p = it.data(0, ROLE_PATH)
+        tag = it.data(0, ROLE_STATUS)
         if p in self.marked:
             color = C.FG_MARKED
+        elif tag:
+            color = getattr(C, "ST_" + tag.upper(), C.FG_FILE)
         elif os.path.basename(p).startswith("."):
             color = C.FG_HIDDEN
         else:
             color = C.FG_FILE
         for c in range(5):
             it.setForeground(c, QBrush(color))
+
+    def apply_status(self, marks: dict, note: str):
+        """Пометки плагинов пришли из фона: цвет имени + подсказка; заметка — в заголовок."""
+        import plugin_api
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it.data(0, ROLE_SORT) == "..":
+                continue
+            tag = marks.get(posixpath.basename(it.data(0, ROLE_PATH)))
+            if tag != it.data(0, ROLE_STATUS):
+                it.setData(0, ROLE_STATUS, tag)
+                it.setToolTip(COL_NAME, plugin_api.STATUS_TAGS.get(tag, "") if tag else "")
+                self._paint(it)
+        self.status_note = note
+        self.status_marked = bool(marks)
+        if not self.header.editing:
+            self.header.show_path()
 
     def update_status(self):
         files = dirs = total = msize = mfiles = mdirs = 0
@@ -1093,6 +1123,9 @@ class MainWindow(QMainWindow):
         r = min(max(settings["splitter"], 0.1), 0.9)
         split.setSizes([round(r * 10000), round((1 - r) * 10000)])   # Qt разложит пропорционально
         split.setChildrenCollapsible(False)
+        for p in self.all_panels():           # панели открылись до того, как попали в окно, — пометки плагинов
+            if scheme(p.fs) != "db":
+                self.plugins.request_status(p)
 
         # командная строка
         self.cmd_label = QLabel()
@@ -1426,6 +1459,7 @@ class MainWindow(QMainWindow):
         for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS)]:
             REGISTRY.remove(afs)
             afs.close()
+        self.plugins.pool.shutdown(wait=False, cancel_futures=True)   # пометки плагинов больше не нужны
         if self.tray:
             self.tray.hide()
         super().closeEvent(e)

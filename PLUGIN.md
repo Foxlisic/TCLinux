@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **2**).
+This document is the complete contract for TCLinux plugins (API version **3**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -38,7 +38,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
   "id": "copy-path",
   "name": "Copy path",
   "version": "1.0.0",
-  "api": 2,
+  "api": 1,
   "description": "Ctrl+Alt+C — copy full paths of selected files",
   "author": "Your Name"
 }
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs. Use `2` (this document). `1` still loads, but then do not use anything marked **[API 2]**. A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`3` if you use `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -98,6 +98,9 @@ Hotkeys:
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
 - Free and recommended: `F2`, `F9`–`F12` (`F9` is taken by the built-in *Make*),
   `Ctrl+Alt+<letter>`, `Ctrl+Shift+<letter>` (except `Ctrl+Shift+F`).
+- Avoid keys desktops take before the program sees them: `Ctrl+Alt+L` (lock screen), `Ctrl+Alt+T`
+  (terminal), `Ctrl+Alt+D` (show desktop), `Ctrl+Alt+Delete`, `Ctrl+Alt+arrows` (workspaces).
+- Many commands → one key that opens a small chooser dialog, the rest only in the menu.
 
 ### `api.get(name, default=None)`
 Read a stored plugin setting during registration (rarely needed).
@@ -155,6 +158,37 @@ The status bar tells the user what was hidden.
 
 Reference: `plugins/archives/` (tar family, zip, single .gz/.bz2/.xz) — `readers.py` has no Qt.
 
+### `api.panel_status(compute)` — **[API 3]** marks on items and a note in the header
+
+Colors file names in **local** panels and adds a short note after the path in the panel header —
+for things like version-control status.
+
+```python
+from plugin_api import PanelStatus
+
+def register(api):
+    api.panel_status(compute)
+
+def compute(path):                      # WORKER THREAD; path — a local directory being shown
+    if not is_mine(path):
+        return None                     # nothing to show here (fast path: no subprocess!)
+    return PanelStatus({"main.py": "modified", "new.py": "untracked", "src": "changed_inside"},
+                       header="main ↑2")
+```
+
+- Called every time a local panel shows a directory: navigation, Ctrl+R, after F5/F6/F7/F8,
+  after changes on disk. Several calls may run at the same time (two panels).
+- `marks`: `{name of an item in THIS directory: tag}`. Tags (`plugin_api.STATUS_TAGS`) and how they
+  look are fixed by the program (colors follow the light/dark theme, tooltip in Russian):
+  `modified`, `added`, `renamed`, `untracked`, `conflict`, `ignored`, `changed_inside` (for a folder
+  that contains changes). Unknown tags and names with `/` are ignored. Marked (selected) items stay red.
+- `header`: up to 60 characters, shown as `/path   ⎇ main ↑2`. Not shown while the path is edited.
+- Must be **fast** (well under a second), must **not** change anything on disk, must not touch Qt,
+  must not ask the user anything. Return `None` quickly for directories that are not yours.
+- An exception is printed to stderr once; the panel simply shows no marks from your plugin.
+- Results for a directory the user has already left are dropped by the program.
+- Not called for SFTP, archive and database panels.
+
 ### `api.on_open(run, suffixes)` — **[API 2]** take over «open file»
 
 `run(ctx, path) -> bool` is called on Enter / double click on a file with one of `suffixes`,
@@ -203,7 +237,8 @@ use normal Python (`if ctx.is_local: …`), then call `ctx.reload()`.
 |---|---|
 | `ctx.run_in_terminal(command, cwd=None, hold=True)` | open a terminal window and run the **shell** command in `cwd` (default `ctx.path`). On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the window open until Enter and shows the exit code. Inside an archive → `PluginError` (check `ctx.kind` first) |
 | `ctx.run_bg(title, fn, progress=False)` | run `fn()` in a background thread with a progress window; returns its result or raises its exception. **[API 2]** `progress=True`: `fn(p)` gets a `Progress`: `p.begin(title, total)`, `p.progress(label, done, total)` (raises `Cancelled` after «Отмена»), `p.cancelled` (bool). Catch `plugin_api.Cancelled` around `run_bg` to treat «Отмена» calmly |
-| `ctx.reload()` | re-read the active panel |
+| `ctx.reload(both=False)` | re-read the active panel; **[API 3]** `both=True` — both panels (after a command that changes files the other panel may show) |
+| `ctx.view_text(title, text, lang="")` | **[API 3]** show text in the program's viewer window (F3): command output, a diff, a log. `lang` — extension for highlighting: `"diff"`, `"json"`, `"py"`… |
 
 **Quoting is mandatory.** `command` is a shell string: build it with
 `plugin_api.shell_join([...])` or `shlex.quote()` — never with f-strings around paths or user
@@ -343,7 +378,7 @@ run the command. Errors at load time are shown in the plugin manager next to the
 
 ## 12. Checklist before finishing a plugin
 
-- [ ] Folder name = `id`, `plugin.json` is valid JSON with `"api": 2`
+- [ ] Folder name = `id`, `plugin.json` is valid JSON with `"api"` = the highest **[API N]** you use
 - [ ] `__init__.py` defines `register(api)` that only calls `api.command(...)`
 - [ ] Only `plugin_api`, PySide6 and the standard library are imported
 - [ ] Hotkey is not in the reserved list and is not `Alt+letter`

@@ -16,15 +16,17 @@ import subprocess
 import sys
 import traceback
 
-from PySide6.QtCore import Qt
+from concurrent.futures import ThreadPoolExecutor
+
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QListWidgetItem, QMessageBox,
                                QVBoxLayout)
 
 import plugin_api
 from bg import run_bg
-from plugin_api import (API_VERSION, RESERVED_KEYS, Context, PluginAPI, Progress, format_error, hold_script,
-                        match_suffix)
+from plugin_api import (API_VERSION, RESERVED_KEYS, STATUS_TAGS, Context, PanelStatus, PluginAPI, Progress,
+                        format_error, hold_script, match_suffix)
 from settings import ssh_shell_command, terminal_command
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +41,7 @@ class Plugin:
         self.folder, self.builtin = folder, builtin
         self.id = os.path.basename(folder)
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
-        self.archives, self.open_hooks = [], []
+        self.archives, self.open_hooks, self.status_providers = [], [], []
 
     @property
     def name(self):
@@ -128,6 +130,21 @@ class Host:
             return run_bg(self.main, title, lambda ui: fn(Progress(ui)), delay=0.3)
         return run_bg(self.main, title, lambda ui: fn(), delay=0.3)
 
+    def view_text(self, title, text, lang):
+        import tempfile
+        from viewer import ViewerWindow
+        ext = re.sub(r"[^\w]", "", lang or "")[:10] or "txt"
+        if not self.main.tmpdir:
+            self.main.tmpdir = tempfile.mkdtemp(prefix="tclinux-")
+        d = os.path.join(self.main.tmpdir, "plugin-text")
+        os.makedirs(d, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=d, prefix="view-", suffix="." + ext)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        w = ViewerWindow(path, self.main, font=self.main.viewer_font(), title=title,
+                         on_font_size=self.main.set_viewer_size)
+        w.show()
+
     def color(self, name):
         from theme import C
         return {"text": C.TEXT, "bg": C.BG, "hint": C.HINT, "error": C.ERROR, "ok": C.WRITABLE_FG,
@@ -153,9 +170,18 @@ class Host:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+class _StatusBus(QObject):
+    """Результаты panel_status из рабочих потоков -> в поток интерфейса (сигнал Qt между потоками)."""
+    done = Signal(object, int, str, object, str)        # панель, поколение, путь, {имя: метка}, заметка
+
+
 class PluginManager:
     def __init__(self, main, menu):
         self.main = main
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="panel-status")
+        self.bus = _StatusBus()
+        self.bus.done.connect(self._apply_status)
+        self._status_errors = set()                        # о сломанном провайдере пишем в stderr один раз
         self.host = Host(main)
         self.plugins: list[Plugin] = []
         self.actions: list[QAction] = []
@@ -197,10 +223,16 @@ class PluginManager:
                 continue
             p.commands = api.commands
             p.archives, p.open_hooks = api.archives, api.open_hooks
+            p.status_providers = api.status_providers
             for c in api.commands:
                 self._add(p, c, taken)
         self.menu.addSeparator()
         self.menu.addAction("Управление &плагинами…", self.dialog)
+        if hasattr(self.main, "rside"):                     # перезагрузка плагинов при открытых панелях
+            all_panels = self.main.all_panels
+            for panel in all_panels():
+                if getattr(panel.fs, "scheme", "") != "db":
+                    self.request_status(panel)
 
     def _add(self, p, c, taken):
         a = QAction(c.title, self.main)
@@ -251,6 +283,49 @@ class PluginManager:
                                         f"Плагин «{p.id}», открытие «{name}»:\n\n{format_error(e)}")
                     return True
         return False
+
+    # ---------- пометки в панели (panel_status) ----------
+    def request_status(self, panel):
+        """Панель показала каталог: спросить провайдеров в фоне. Только локальные панели."""
+        panel.status_gen = getattr(panel, "status_gen", 0) + 1
+        providers = [(p.id, s.fn) for p in self.plugins for s in p.status_providers]
+        if not providers or not panel.fs.local:
+            if getattr(panel, "status_note", "") or getattr(panel, "status_marked", False):
+                panel.apply_status({}, "")                  # плагин выключили — убрать старые пометки
+            return
+        gen, path = panel.status_gen, panel.path
+
+        def work():
+            marks, notes = {}, []
+            for pid, fn in providers:
+                try:
+                    res = fn(path)
+                except Exception as e:                      # noqa: BLE001 — чужой код
+                    if pid not in self._status_errors:
+                        self._status_errors.add(pid)
+                        print(f"tclinux: плагин {pid}: panel_status: {format_error(e)}", file=sys.stderr)
+                    continue
+                if not isinstance(res, PanelStatus):
+                    continue
+                for name, tag in res.marks.items():
+                    if isinstance(name, str) and tag in STATUS_TAGS and "/" not in name:
+                        marks.setdefault(name, tag)         # первый плагин важнее
+                if res.header.strip():
+                    notes.append(" ".join(res.header.split())[:60])
+            self.bus.done.emit(panel, gen, path, marks, "  ".join(notes))
+
+        self.pool.submit(work)
+
+    def _apply_status(self, panel, gen, path, marks, note):
+        try:
+            alive = panel.status_gen == gen and panel.path == path and panel.fs.local
+        except RuntimeError:                               # панель уже закрыта (вкладку убрали)
+            return
+        if alive:
+            try:
+                panel.apply_status(marks, note)
+            except RuntimeError:
+                pass
 
     def run(self, c):
         p = self.main.active
