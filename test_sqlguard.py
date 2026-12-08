@@ -103,4 +103,18 @@ wok("INSERT INTO orders (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id", "p
 wbad("UPDATE orders SET s = nextval('seq')", "postgres", "shop", why="nextval")
 # без разрешений запись не проходит вообще
 assert not check("UPDATE users SET a=1 WHERE id=1", "mysql").ok
+# ---------- правка строки: только «SELECT * FROM одна_таблица …» ----------
+from sqlguard import single_table_select as one
+assert one("SELECT * FROM users", "mysql", "app") == "users"
+assert one("select * from `users` where id > 5 order by id desc limit 10;", "mysql", "app") == "users"
+assert one("SELECT * FROM app.users", "mysql", "app") == "users"
+assert one("SELECT * FROM other.users", "mysql", "app") is None                       # чужая база
+assert one("SELECT id, name FROM users", "mysql", "app") is None                       # не «*»
+assert one("SELECT * FROM users u", "mysql", "app") is None                             # алиас
+assert one("SELECT * FROM users JOIN orders ON 1", "mysql", "app") is None
+assert one("SELECT * FROM users, orders", "mysql", "app") is None
+assert one("SELECT * FROM users UNION SELECT * FROM old_users", "mysql", "app") is None
+assert one("SELECT * FROM users WHERE id IN (SELECT a FROM b, c)", "mysql", "app") == "users"   # запятая в подзапросе — можно
+assert one("SELECT * FROM audit.log WHERE id = 1", "postgres") == "audit.log"
+assert one('SELECT * FROM "Users"', "postgres") == "Users" and one("SELECT * FROM Users", "postgres") == "users"
 print("sqlguard ok")

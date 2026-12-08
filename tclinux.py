@@ -30,6 +30,7 @@ import dbdrv
 import dataclasses
 from dbfs import DbFS
 from db_viewer import DbTableWindow
+from db_schema import SchemaWindow
 from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
@@ -1010,6 +1011,7 @@ class MainWindow(QMainWindow):
         self._shortcut("Shift+F8", lambda: self.op_delete(permanent=True))
         self._shortcut("Ctrl+W", lambda: self.active.side.close_tab(self.active.side.bar.currentIndex()))
         self._shortcut("Ctrl+U", self.op_swap)
+        self._shortcut("F1", self.op_db_schema)
         # Ctrl+R — как в TC: перечитать активную панель (на сервере — в фоне, курсор и пометки сохраняются)
         self._shortcut("Ctrl+R", lambda: self.active.reload())
 
@@ -1765,6 +1767,105 @@ class MainWindow(QMainWindow):
     def db_icons(self):
         return db_icons()
 
+    def _db_tables(self):
+        """Выбранные в панели базы таблицы: (база, таблица, ≈строк) — помеченные или под курсором."""
+        a = self.active
+        res = []
+        for p in a.selected_paths():
+            parts = [x for x in p.split("/") if x]
+            if len(parts) == 2:
+                rows = 0
+                for i in range(a.tree.topLevelItemCount()):
+                    it = a.tree.topLevelItem(i)
+                    if it.data(0, ROLE_PATH) == p:
+                        rows = max(0, it.data(COL_EXT, ROLE_SORT) or 0)
+                res.append((parts[0], parts[1], rows))
+        return res
+
+    def op_db_schema(self):
+        """F1 в панели базы — схема таблицы под курсором (поля, индексы, CREATE)."""
+        a = self.active
+        if scheme(a.fs) != "db":
+            self.statusBar().showMessage("F1 — схема таблицы: встань на таблицу в панели базы (Ctrl+B)", 4000)
+            return
+        it = a.tree.currentItem()
+        parts = [x for x in (it.data(0, ROLE_PATH) if it else "").split("/") if x]
+        if len(parts) != 2 or it.data(0, ROLE_SORT) == "..":
+            self.statusBar().showMessage("F1 — встань на таблицу", 3000)
+            return
+        db, table = parts
+        try:
+            if not a.fs.ensure(f"/{db}"):
+                return
+            info = run_bg(self, "Схема таблицы", lambda ui: a.fs.describe(db, table), delay=0.3, abandon=True)
+        except fileops.Cancelled:
+            return
+        except Exception as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось прочитать схему:\n\n{e}")
+            return
+        SchemaWindow(self, a.uri(it.data(0, ROLE_PATH)), info, self.settings["viewer_font_size"]).show()
+
+    def op_db_export(self):
+        """F5 из панели базы: выбранные таблицы -> CSV в каталог соседней (файловой) панели."""
+        a, other = self.active, self.other()
+        tables = self._db_tables()
+        if not tables:
+            self.statusBar().showMessage("F5 — выгрузка в CSV: встань на таблицу или пометь несколько (пробел)", 5000)
+            return
+        if scheme(other.fs) == "db":
+            QMessageBox.warning(self, "TCLinux", "Выгружать можно в файловую панель (локальную или SFTP).")
+            return
+        what = f"«{tables[0][1]}»" if len(tables) == 1 else f"{len(tables)} таблиц(ы)"
+        target = self.ask_text("Выгрузка в CSV", f"Выгрузить {what} в CSV в каталог:", other.uri().rstrip("/") + "/")
+        if not target:
+            return
+        got = self.resolve(target, other.fs, other.path)
+        if not got:
+            return
+        dst_fs, dst_dir = got
+        if scheme(dst_fs) == "db" or not dst_fs.isdir(dst_dir):
+            QMessageBox.warning(self, "TCLinux", f"Это не каталог:\n{target}")
+            return
+        jobs = []
+        for db, table, rows in tables:
+            dst = posixpath.join(dst_dir, table.replace("/", "_") + ".csv")
+            if dst_fs.lexists(dst):
+                ans = QMessageBox.question(self, "Файл существует", f"{dst_fs.uri(dst)}\n\nПерезаписать?",
+                                           QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+                if ans == QMessageBox.Cancel:
+                    return
+                if ans != QMessageBox.Yes:
+                    continue
+            jobs.append((db, table, rows, dst))
+        try:
+            for db in {j[0] for j in jobs}:
+                if not a.fs.ensure(f"/{db}"):
+                    return
+        except Exception as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось подключиться:\n\n{e}")
+            return
+
+        def work(ui):
+            errs, done = [], 0
+            for db, table, rows, dst in jobs:
+                try:
+                    done += a.fs.export_csv(ui, db, table, dst_fs, dst, total=rows)
+                except fileops.Cancelled:
+                    errs.append("Выгрузка прервана")
+                    break
+                except Exception as e:
+                    errs.append(f"{table}: {e}")
+            return errs, done
+        try:
+            errs, done = self.bg("Выгрузка в CSV", work)
+        except fileops.Cancelled:
+            return
+        other.reload()
+        if errs:
+            QMessageBox.warning(self, "TCLinux", "\n".join(errs[:20]))
+        else:
+            self.statusBar().showMessage(f"✔ Выгружено строк: {done:,} → {dst_fs.uri(dst_dir)}".replace(",", " "), 6000)
+
     def op_db_view(self):
         """F3 в панели базы: на таблице — её данные; на базе — пустая консоль SQL к ней."""
         a = self.active
@@ -1863,6 +1964,9 @@ class MainWindow(QMainWindow):
 
     # ---------- F5 / F6 / Shift+F6 ----------
     def op_transfer(self, move: bool, target: str | None = None):
+        if scheme(self.active.fs) == "db" and not move:
+            self.op_db_export()                # F5 из панели базы — выгрузка таблиц в CSV
+            return
         if not self.files_only("Копирование и перемещение"):
             return
         src = self.active.selected_paths()

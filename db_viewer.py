@@ -13,13 +13,17 @@ import time
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QGuiApplication, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QGridLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSplitter, QTableView, QVBoxLayout, QWidget)
 
 import dbdrv
 import fileops
 import sqlguard
 from bg import run_bg
+from db_schema import SchemaWindow
+from dbfs import build_row_update
+from sqlguard import quote_ident
 
 PAGE = 500                 # строк за одну порцию
 MAX_ROWS = 100_000         # потолок для запросов, которые не режутся на порции (свой LIMIT, SHOW…)
@@ -59,6 +63,10 @@ class ResultModel(QAbstractTableModel):
             self.rows.extend(rows)
             self.endInsertRows()
         self.more, self.loading = more, False
+
+    def set_row(self, i, row):
+        self.rows[i] = tuple(row)
+        self.dataChanged.emit(self.index(i, 0), self.index(i, len(self.cols) - 1))
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -134,6 +142,124 @@ class CommitDialog(QDialog):
         self.left -= 1
 
 
+def is_blob(v):
+    return isinstance(v, (bytes, bytearray, memoryview))
+
+
+def edit_text(v):
+    """Значение -> текст для правки (обратимо для чисел, строк, дат)."""
+    if v is None:
+        return ""
+    if isinstance(v, datetime.datetime):
+        return v.isoformat(" ")
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    return str(v)
+
+
+class RowDialog(QDialog):
+    """Строка таблицы: поля сверху вниз, слева имя, справа значение (высота по тексту, до 100 px).
+    BLOB — только размер. Если editable — правка и «Сохранить» (on_save(изменения) -> True: закрыть)."""
+
+    MAX_FIELD_H = 100
+
+    def __init__(self, parent, title, cols, row, columns_info, editable, why_readonly, on_save, font):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.on_save = on_save
+        self.fields = []                       # (имя, editor, null_box, исходный текст, исходный NULL)
+        info = {c["name"]: c for c in columns_info}
+
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setVerticalSpacing(6)
+        fm = None
+        for r, (name, v) in enumerate(zip(cols, row)):
+            ci = info.get(name, {})
+            lab = QLabel(f"<b>{name}</b>")
+            lab.setToolTip(ci.get("type", ""))
+            lab.setAlignment(Qt.AlignRight | Qt.AlignTop)
+            grid.addWidget(lab, r, 0)
+            if is_blob(v):
+                ed = QLineEdit(f"{len(bytes(v)):,} байт".replace(",", " "))   # BLOB — только размер
+                ed.setEnabled(False)
+                grid.addWidget(ed, r, 1)
+                continue
+            ed = QPlainTextEdit()
+            ed.setFont(font)
+            ed.setTabChangesFocus(True)
+            text = edit_text(v)
+            ed.setPlainText(text)
+            ed.setReadOnly(not editable)
+            fm = fm or ed.fontMetrics()
+            lines = max(1, text.count("\n") + 1 + len(text) // 120)          # грубо: переносы длинных строк
+            ed.setFixedHeight(min(self.MAX_FIELD_H, fm.lineSpacing() * lines + 12))
+            grid.addWidget(ed, r, 1)
+            box = None
+            if editable and (ci.get("null") or v is None):
+                box = QCheckBox("NULL")
+                box.setChecked(v is None)
+                ed.setEnabled(v is not None)
+                box.toggled.connect(lambda on, ed=ed: ed.setEnabled(not on))
+                grid.addWidget(box, r, 2, Qt.AlignTop)
+            elif v is None:
+                ed.setPlaceholderText("NULL")
+            self.fields.append((name, ed, box, text, v is None))
+
+        inner = QWidget()
+        inner.setLayout(grid)
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+
+        self.err = QLabel()
+        self.err.setWordWrap(True)
+        self.err.setStyleSheet("color:#B00020;")
+        self.err.hide()
+        buttons = QHBoxLayout()
+        if not editable and why_readonly:
+            note = QLabel(f"🔒 {why_readonly}")
+            note.setStyleSheet("color:gray;")
+            buttons.addWidget(note)
+        buttons.addStretch(1)
+        close = QPushButton("Закрыть")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        if editable:
+            save = QPushButton("Сохранить")
+            save.setDefault(True)
+            save.clicked.connect(self._save)
+            buttons.addWidget(save)
+        lay = QVBoxLayout(self)
+        lay.addWidget(scroll, 1)
+        lay.addWidget(self.err)
+        lay.addLayout(buttons)
+
+        a = (parent.screen() if parent else QGuiApplication.primaryScreen()).availableGeometry()
+        self.resize(int(a.width() * 0.5), min(int(a.height() * 0.8), inner.sizeHint().height() + 90))
+
+    def changes(self):
+        res = {}
+        for name, ed, box, text0, null0 in self.fields:
+            null = box.isChecked() if box else null0
+            text = ed.toPlainText()
+            if null != null0 or (not null and text != text0):
+                res[name] = None if null else text
+        return res
+
+    def _save(self):
+        ch = self.changes()
+        if not ch:
+            self.accept()                      # ничего не меняли — просто закрыть
+            return
+        err = self.on_save(ch)
+        if err:
+            self.err.setText(err)
+            self.err.show()
+        else:
+            self.accept()
+
+
 class SqlEdit(QPlainTextEdit):
     def __init__(self, on_run):
         super().__init__()
@@ -153,6 +279,8 @@ class DbTableWindow(QMainWindow):
         self.main, self.fs, self.db, self.table = main, fs, db, table
         self.dialect = fs.conf.kind
         self.verdict, self.offset = None, 0
+        self.info = None                       # схема таблицы (describe) — по требованию
+        self.cell_font = None
         where = fs.uri(f"/{db}" + (f"/{table}" if table else ""))
         self.setWindowTitle(f"{'Таблица' if table else 'SQL'} — {where}")
 
@@ -191,6 +319,8 @@ class DbTableWindow(QMainWindow):
         self.view.setWordWrap(False)
         cell = QFont(mono)
         self.view.setFont(cell)
+        self.cell_font = cell
+        self.view.doubleClicked.connect(lambda idx: self.open_row(idx.row()))
         self.view.verticalHeader().setDefaultSectionSize(self.view.fontMetrics().height() + 6)
         copy = QAction(self.view)
         copy.setShortcut(QKeySequence.Copy)
@@ -208,6 +338,11 @@ class DbTableWindow(QMainWindow):
         esc.setShortcut(QKeySequence("Esc"))
         esc.triggered.connect(self.close)
         self.addAction(esc)
+        if table:
+            f1 = QAction(self)
+            f1.setShortcut(QKeySequence("F1"))
+            f1.triggered.connect(self.show_schema)
+            self.addAction(f1)
 
         self._place()
         if table:
@@ -340,6 +475,94 @@ class DbTableWindow(QMainWindow):
         if not self.verdict.pageable and n >= MAX_ROWS:
             cap = f" (показаны первые {MAX_ROWS:,})".replace(",", " ")
         self.statusBar().showMessage(f"Строк: {n:,}{cap}{tail}   ·   {secs:.2f} с".replace(",", " "))
+
+    # ---------- схема и правка строки ----------
+    def table_info(self):
+        if self.info is None and self.table:
+            try:
+                self.info = run_bg(self, "Схема таблицы", lambda ui: self.fs.describe(self.db, self.table),
+                                   delay=0.3, abandon=True)
+            except Exception as e:
+                self._error(f"Не удалось прочитать схему: {e}")
+        return self.info
+
+    def show_schema(self):
+        info = self.table_info()
+        if info:
+            SchemaWindow(self, self.fs.uri(f"/{self.db}/{self.table}"), info,
+                         self.cell_font.pointSize() if self.cell_font else 12).show()
+
+    def _editable(self):
+        """(можно ли править, почему нельзя). Правка — только если всё совпало."""
+        if not self.table or f"{self.db}.{self.table}" not in self.fs.writable:
+            return False, "только просмотр — запись в таблицу не разрешена (Insert в панели)"
+        v = self.verdict
+        name = sqlguard.single_table_select(v.sql, self.dialect, self.db) if v and v.first == "SELECT" else None
+        if name != self.table:
+            return False, "правка — только для результата «SELECT * FROM таблица …»"
+        info = self.table_info()
+        if not info or not info["pk"]:
+            return False, "у таблицы нет первичного ключа — правка невозможна"
+        if not all(c in self.model.cols for c in info["pk"]):
+            return False, "в результате нет колонок первичного ключа"
+        return True, ""
+
+    def open_row(self, i):
+        if not (0 <= i < len(self.model.rows)):
+            return
+        editable, why = self._editable()
+        info = self.info or {"columns": []}
+        title = f"Строка {i + 1} — {self.fs.uri('/' + self.db + ('/' + self.table if self.table else ''))}"
+        dlg = RowDialog(self, title, self.model.cols, self.model.rows[i], info["columns"], editable, why,
+                        lambda ch: self.save_row(i, ch), self.cell_font or QFont())
+        dlg.exec()
+
+    def save_row(self, i, changes):
+        """UPDATE ровно одной строки: по первичному ключу И по старым значениям изменённых полей —
+        если строку успели изменить, обновится 0 строк и ничего не перезапишется.
+        Применяется, только если изменилась ровно 1 строка; иначе — откат. Возвращает текст ошибки или None."""
+        if f"{self.db}.{self.table}" not in self.fs.writable:
+            return "Запись в таблицу уже выключена"
+        info, cols, row = self.info, self.model.cols, self.model.rows[i]
+        types = {c["name"]: c["type"] for c in info["columns"]}
+        q = lambda c: quote_ident(self.dialect, c)
+        ref = self.fs.ref(self.db, self.table)
+        try:
+            sql, args = build_row_update(self.dialect, ref, types, info["pk"], cols, row, changes)
+        except ValueError as e:
+            return str(e)
+        try:
+            s = self.fs.session(self.db)
+            n, committed = run_bg(self, "Сохранение строки",
+                                  lambda ui: s.run_write(sql, self.db, lambda k: k == 1, args=args),
+                                  delay=0.3, abandon=True)
+        except fileops.Cancelled:
+            s.cancel()
+            return "Прервано — ничего не сохранено"
+        except dbdrv.ReadOnlyLost as e:
+            self.fs.drop_session(self.db)
+            QMessageBox.critical(self, "Защита базы", str(e))
+            return "Сеанс закрыт из соображений безопасности"
+        except Exception as e:
+            return f"Ошибка — ничего не сохранено: {e}"
+        if not committed:
+            if not n or n <= 0:
+                return ("Строка не сохранена: её не нашли или её уже изменил кто-то другой "
+                        "(обнови результат — Ctrl+Enter)")
+            return f"Изменилось бы {n} строк вместо одной — откат, ничего не сохранено"
+        # перечитать строку из базы, чтобы показать то, что там теперь на самом деле
+        try:
+            pk_where = " AND ".join(f"{q(c)} = %s" for c in info["pk"])
+            pk_args = tuple(row[cols.index(c)] for c in info["pk"])
+            _c, fresh = run_bg(self, "Чтение строки",
+                               lambda ui: s.query(f"SELECT * FROM {ref} WHERE {pk_where}", pk_args),
+                               delay=0.3, abandon=True)
+            if fresh and len(fresh[0]) == len(cols):
+                self.model.set_row(i, fresh[0])
+        except Exception:
+            pass
+        self.statusBar().showMessage(f"✔ Строка {i + 1} сохранена")
+        return None
 
     def copy_cells(self):
         """Ctrl+C — выделенные ячейки как TSV (вставляются в таблицу как таблица)."""

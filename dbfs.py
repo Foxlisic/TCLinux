@@ -10,10 +10,14 @@
 Цифры берутся из метаданных, а не COUNT(*): на больших таблицах COUNT считается минутами.
 InnoDB и PostgreSQL дают оценку числа строк — в панели она показывается как «≈».
 """
+import csv
+import datetime
+import io
 import posixpath
 import stat as st
 from dataclasses import dataclass
 
+from sqlguard import quote_ident, table_ref
 from vfs import FS
 
 MYSQL_SYSTEM = {"information_schema", "performance_schema", "mysql", "sys"}
@@ -178,9 +182,164 @@ class DbFS(FS):
             e.writable = f"{db}.{e.name}" in self.writable
         return res
 
+    # ---------- схема таблицы (F1) ----------
+    def ref(self, db, table):
+        """Ссылка на таблицу для SQL: MySQL — `база`.`таблица` (сеанс общий), PG — "схема"."таблица"."""
+        r = table_ref(self.conf.kind, table)
+        return f"{quote_ident('mysql', db)}.{r}" if self.conf.kind == "mysql" else r
+
+    def describe(self, db, table):
+        """{'columns': [{name,type,null,default,key,extra,comment}], 'indexes': [{name,columns,unique,
+        primary,type}], 'pk': [колонки первичного ключа], 'ddl': текст CREATE или None}. Только чтение."""
+        s = self.session(db)
+        if self.conf.kind == "mysql":
+            _, cols = s.query(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT "
+                "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s "
+                "ORDER BY ORDINAL_POSITION", (db, table))
+            _, stat = s.query(
+                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART "
+                "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s "
+                "ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX", (db, table))
+            indexes = {}
+            for name, non_unique, col, itype, sub in stat:
+                ix = indexes.setdefault(name, dict(name=name, columns=[], unique=not int(non_unique),
+                                                   primary=name == "PRIMARY", type=itype or ""))
+                ix["columns"].append(f"{col}({sub})" if sub else col)
+            pk = [c for c in indexes.get("PRIMARY", {}).get("columns", []) if "(" not in c]
+            try:
+                _, r = s.query(f"SHOW CREATE TABLE {self.ref(db, table)}")
+                ddl = r[0][1] if r else None
+            except Exception:
+                ddl = None
+            columns = [dict(name=n, type=t, null=nl == "YES", default=df, key=k or "", extra=ex or "",
+                            comment=cm or "") for n, t, nl, df, k, ex, cm in cols]
+            return dict(columns=columns, indexes=list(indexes.values()), pk=pk, ddl=ddl)
+
+        ref = table_ref("postgres", table)
+        _, cols = s.query(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, "
+            "pg_get_expr(d.adbin, d.adrelid), COALESCE(col_description(a.attrelid, a.attnum), '') "
+            "FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+            "WHERE a.attrelid = %s::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", (ref,))
+        _, idx = s.query(
+            "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid), "
+            "ARRAY(SELECT a.attname FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) "
+            "      JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum ORDER BY k.ord) "
+            "FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam "
+            "WHERE ix.indrelid = %s::regclass ORDER BY NOT ix.indisprimary, i.relname", (ref,))
+        indexes = [dict(name=n, columns=list(c or []), unique=bool(u), primary=bool(p), type=am or "", ddl=dd)
+                   for n, u, p, am, dd, c in idx]
+        pk = next((ix["columns"] for ix in indexes if ix["primary"]), [])
+        columns = [dict(name=n, type=t, null=bool(nl), default=df, key="PRI" if n in pk else "", extra="",
+                        comment=cm or "") for n, t, nl, df, cm in cols]
+        ddl = "\n".join(ix["ddl"] + ";" for ix in indexes) or None   # у PostgreSQL нет SHOW CREATE TABLE
+        return dict(columns=columns, indexes=indexes, pk=pk, ddl=ddl)
+
+    # ---------- F5: таблица -> CSV ----------
+    def export_csv(self, ui, db, table, dst_fs, dst, page=5000, total=None):
+        """Выгрузить таблицу в CSV на любую файловую FS (локально или по SFTP).
+        Порциями: если первичный ключ из одной колонки — по ключу (WHERE id > последний), это
+        быстро на любой глубине; иначе — OFFSET. Пишем в *.tclinux-part и только в конце
+        переименовываем: отмена/ошибка не оставляют полуфайл под настоящим именем."""
+        s = self.session(db)
+        pk = self.describe(db, table)["pk"]
+        q = lambda c: quote_ident(self.conf.kind, c)
+        ref = self.ref(db, table)
+        key = pk[0] if len(pk) == 1 else None
+        part = dst + ".tclinux-part"
+        if dst_fs.lexists(part):
+            dst_fs.remove(part)
+        done, header = 0, False
+        ui.begin(f"Выгрузка {table} в CSV", total or 0)
+        fo = dst_fs.open_write(part)
+        try:
+            with fo:
+                last, offset = None, 0
+                while True:
+                    if key:
+                        where = f" WHERE {q(key)} > %s" if last is not None else ""
+                        cols, rows = s.query(f"SELECT * FROM {ref}{where} ORDER BY {q(key)} LIMIT {int(page)}",
+                                             (last,) if last is not None else None)
+                    else:
+                        order = (" ORDER BY " + ", ".join(q(c) for c in pk)) if pk else ""
+                        cols, rows = s.query(f"SELECT * FROM {ref}{order} LIMIT {int(page)} OFFSET {int(offset)}")
+                    buf = io.StringIO()
+                    w = csv.writer(buf)
+                    if not header:
+                        w.writerow(cols)
+                        header = True
+                    for r in rows:
+                        w.writerow([csv_value(v) for v in r])
+                    fo.write(buf.getvalue().encode("utf-8"))
+                    done += len(rows)
+                    ui.progress(f"{table}: {done:,} строк".replace(",", " "), done, max(total or 0, done))
+                    if len(rows) < page:
+                        break
+                    if key:
+                        last = rows[-1][cols.index(key)]
+                    else:
+                        offset += page
+            dst_fs.replace(part, dst)
+        except BaseException:
+            try:
+                dst_fs.remove(part)
+            except Exception:
+                pass
+            raise
+        finally:
+            ui.end()
+        return done
+
+
+def csv_value(v):
+    if v is None:
+        return ""
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(v).hex()
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return v.isoformat(" ") if isinstance(v, datetime.datetime) else v.isoformat()
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    return str(v)
+
 
 def _int(v):
     try:
         return None if v is None else int(v)
     except (TypeError, ValueError):
         return None
+
+
+def build_row_update(dialect, ref, types, pk, cols, row, changes):
+    """UPDATE одной строки для окна правки -> (sql, args).
+    WHERE: первичный ключ И старые значения изменённых полей (NULL-безопасное сравнение) —
+    если строку уже изменил кто-то другой, обновится 0 строк. Значения — только параметрами;
+    имена — через quote_ident; типы для CAST (PostgreSQL) — из каталога базы."""
+    if not pk:
+        raise ValueError("нет первичного ключа")
+    if not changes:
+        raise ValueError("нет изменений")
+    q = lambda c: quote_ident(dialect, c)
+    pg = dialect == "postgres"
+    unknown = [c for c in list(changes) + list(pk) if c not in cols]
+    if unknown:
+        raise ValueError(f"нет колонок в результате: {', '.join(unknown)}")
+    sets, args = [], []
+    for col, new in changes.items():
+        if new is None:
+            sets.append(f"{q(col)} = NULL")
+        else:
+            sets.append(f"{q(col)} = CAST(%s AS {types[col]})" if pg and col in types else f"{q(col)} = %s")
+            args.append(new)
+    where, wargs = [], []
+    for c in pk:
+        where.append(f"{q(c)} = %s")
+        wargs.append(row[cols.index(c)])
+    for col in changes:
+        ov = row[cols.index(col)]
+        if pg and (isinstance(ov, (dict, list)) or "json" in types.get(col, "")):
+            continue                                  # json в PostgreSQL на равенство не сравнить
+        where.append(f"{q(col)} IS NOT DISTINCT FROM %s" if pg else f"{q(col)} <=> %s")
+        wargs.append(ov)
+    return f"UPDATE {ref} SET {', '.join(sets)} WHERE {' AND '.join(where)}", tuple(args + wargs)

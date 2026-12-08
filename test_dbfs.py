@@ -76,4 +76,103 @@ pg2 = DbFS(DbConn(name="pg2", kind="postgres", user="ro"), lambda db: None)
 assert pg2.ensure("/shop") is False
 try: pg2.listdir("/shop"); assert 0
 except ConnectionError: pass
+# ---------- F1: схема ----------
+import csv, tempfile
+from vfs import LOCAL
+class SchemaSession(FakeSession):
+    def __init__(s, kind, rows_n=0, pk="id"):
+        super().__init__(kind); s.n = rows_n; s.pk = pk
+    def query(s, sql, args=None):
+        s.log.append((sql, args))
+        if "information_schema.COLUMNS" in sql:
+            return [], [("id", "int(11)", "NO", None, "PRI", "auto_increment", ""),
+                        ("name", "varchar(64)", "YES", None, "", "", "имя"), ("data", "blob", "YES", None, "", "", "")]
+        if "information_schema.STATISTICS" in sql:
+            pkrows = [("PRIMARY", 0, s.pk, "BTREE", None)] if s.pk else []
+            return [], pkrows + [("ix_name", 1, "name", "BTREE", 10)]
+        if sql.startswith("SHOW CREATE TABLE"):
+            assert sql == "SHOW CREATE TABLE `app`.`users`"
+            return [], [("users", "CREATE TABLE `users` (...)")]
+        if "pg_attribute a LEFT JOIN" in sql:
+            assert args == ('"audit"."log"',)
+            return [], [("id", "bigint", False, "nextval('log_id_seq'::regclass)", ""), ("msg", "text", True, None, "текст")]
+        if "pg_index ix" in sql:
+            return [], [("log_pkey", True, True, "btree", "CREATE UNIQUE INDEX log_pkey ON audit.log USING btree (id)", ["id"])]
+        if sql.startswith("SELECT * FROM"):                       # выгрузка: «таблица» из s.n строк
+            ids = list(range(1, s.n + 1))
+            if "WHERE `id` > %s" in sql: ids = [i for i in ids if i > args[0]]
+            lim = int(sql.split("LIMIT ")[1].split()[0]); off = int(sql.split("OFFSET ")[1]) if "OFFSET" in sql else 0
+            ids = ids[off:off + lim]
+            return ["id", "name", "data"], [(i, f"n,{i}" if i % 2 else None, b"\x01\xff") for i in ids]
+        return super().query(sql, args)
+
+fs = DbFS(DbConn(name="prod", user="ro"), lambda db: SchemaSession("mysql", 12_345))
+fs.ensure("/app")
+info = fs.describe("app", "users")
+assert [c["name"] for c in info["columns"]] == ["id", "name", "data"] and info["columns"][1]["null"]
+assert info["pk"] == ["id"] and info["indexes"][0]["primary"] and info["indexes"][1]["columns"] == ["name(10)"]
+assert info["indexes"][1]["unique"] is False and info["ddl"].startswith("CREATE TABLE")
+assert all(a == ("app", "users") for q, a in fs.sessions[None].log if "information_schema" in q)   # параметрами
+pg = DbFS(DbConn(name="pg", kind="postgres", user="ro"), lambda db: SchemaSession("pg"))
+pg.ensure("/shop")
+info = pg.describe("shop", "audit.log")
+assert info["pk"] == ["id"] and info["columns"][0]["key"] == "PRI" and info["columns"][1]["null"]
+assert "CREATE UNIQUE INDEX" in info["ddl"]
+
+# ---------- F5: CSV ----------
+class UI:
+    def __init__(s, stop_at=None): s.stop_at, s.last = stop_at, None
+    def begin(s, *a): pass
+    def end(s): pass
+    def progress(s, label, done, total):
+        s.last = (done, total)
+        if s.stop_at and done >= s.stop_at: raise fo.Cancelled
+with tempfile.TemporaryDirectory() as d:
+    out = f"{d}/users.csv"
+    ui = UI()
+    n = fs.export_csv(ui, "app", "users", LOCAL, out, page=5000, total=12_000)
+    rows = list(csv.reader(open(out, encoding="utf-8")))
+    assert n == 12_345 and len(rows) == 12_346 and rows[0] == ["id", "name", "data"]
+    assert rows[1] == ["1", "n,1", "0x01ff"] and rows[2] == ["2", "", "0x01ff"]           # запятая в значении, NULL — пусто
+    assert [r[0] for r in rows[1:]] == [str(i) for i in range(1, 12_346)]               # без дублей и пропусков
+    keyset = [q for q, a in fs.sessions[None].log if q.startswith("SELECT * FROM")]
+    assert "OFFSET" not in " ".join(keyset) and any("WHERE `id` > %s" in q for q in keyset)   # по ключу, а не OFFSET
+    assert ui.last == (12_345, 12_345) and not os.path.exists(out + ".tclinux-part")
+    # таблица без первичного ключа — через OFFSET
+    nopk = DbFS(DbConn(name="np", user="ro"), lambda db: SchemaSession("mysql", 7, pk=None)); nopk.ensure("/app")
+    assert nopk.export_csv(UI(), "app", "t", LOCAL, f"{d}/t.csv", page=3) == 7
+    assert len(open(f"{d}/t.csv").read().splitlines()) == 8
+    # отмена посреди — ни полуфайла, ни «настоящего» файла
+    try: fs.export_csv(UI(stop_at=5000), "app", "users", LOCAL, f"{d}/x.csv", page=5000); assert 0
+    except fo.Cancelled: pass
+    assert sorted(os.listdir(d)) == ["t.csv", "users.csv"]
+    # старый файл при отмене перезаписи остаётся целым
+    try: fs.export_csv(UI(stop_at=1), "app", "users", LOCAL, out, page=5000); assert 0
+    except fo.Cancelled: pass
+    assert len(open(out).read().splitlines()) == 12_346
+# ---------- правка строки: UPDATE ровно той строки, что видишь ----------
+from dbfs import build_row_update
+import datetime as dt
+cols = ["id", "name", "note", "created"]
+row = (5, "old", None, dt.datetime(2026, 1, 2, 3, 4, 5))
+sql, args = build_row_update("mysql", "`app`.`users`", {}, ["id"], cols, row, {"name": "new", "note": "x"})
+assert sql == "UPDATE `app`.`users` SET `name` = %s, `note` = %s WHERE `id` = %s AND `name` <=> %s AND `note` <=> %s"
+assert args == ("new", "x", 5, "old", None)                    # старые значения — для защиты от чужой правки
+sql, args = build_row_update("mysql", "`t`", {}, ["id"], cols, row, {"name": None})
+assert "`name` = NULL" in sql and args == (5, "old")            # NULL — не параметром-строкой
+types = {"id": "bigint", "name": "character varying(64)", "meta": "jsonb", "created": "timestamp without time zone"}
+sql, args = build_row_update("postgres", '"audit"."log"', types, ["id"], cols + ["meta"], row + ({"a": 1},),
+                             {"created": "2026-02-02 10:00:00", "meta": '{"a": 2}'})
+assert 'CAST(%s AS timestamp without time zone)' in sql and 'CAST(%s AS jsonb)' in sql
+assert '"created" IS NOT DISTINCT FROM %s' in sql and '"meta" IS NOT DISTINCT FROM' not in sql   # jsonb не сравниваем
+assert args[-2:] == (5, dt.datetime(2026, 1, 2, 3, 4, 5))
+sql, _ = build_row_update("mysql", "`t`", {}, ["a", "b"], ["a", "b", "c"], (1, 2, 3), {"c": "9"})
+assert "WHERE `a` = %s AND `b` = %s AND `c` <=> %s" in sql      # составной ключ
+for bad_args in [(["id"], cols, {}), ([], cols, {"name": "x"}), (["id"], ["name"], {"name": "x"}),
+                 (["id"], cols, {"evil`col": "x"})]:
+    pk_, cols_, ch_ = bad_args
+    try: build_row_update("mysql", "`t`", {}, pk_, cols_, (1,) * len(cols_), ch_); assert 0, bad_args
+    except ValueError: pass
+sql, _ = build_row_update("mysql", "`t`", {}, ["id"], ["id", "we`ird"], (1, "a"), {"we`ird": "b"})
+assert "`we``ird` = %s" in sql                                  # имя колонки экранировано
 print("dbfs ok")

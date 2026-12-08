@@ -69,7 +69,7 @@ class Session:
             self._verify_read_only()
             return cols, rows, affected
 
-    def run_write(self, sql: str, use_db: str | None, decide):
+    def run_write(self, sql: str, use_db: str | None, decide, args=None):
         """Запись в явной транзакции: начать READ WRITE, выполнить, спросить decide(изменено строк),
         COMMIT или ROLLBACK. Любая ошибка или отмена — ROLLBACK. Транзакция не переживает этот вызов.
         Режим сеанса по умолчанию остаётся «только чтение» — после всего это проверяется."""
@@ -85,7 +85,7 @@ class Session:
                     cur.execute("START TRANSACTION READ WRITE")   # только эта транзакция пишущая
                 else:
                     cur.execute("BEGIN READ WRITE")
-                cur.execute(sql)
+                cur.execute(sql, args)
                 affected = cur.rowcount
                 if affected and affected > 0 and decide(affected):
                     cur.execute("COMMIT")
@@ -132,6 +132,7 @@ class Session:
                 pass
 
     def query(self, sql: str, args=None):
+        """Служебный запрос программы (метаданные, выгрузка). Пользовательские — только run_user/run_write."""
         with self.lock:
             cur = self.raw.cursor()
             try:

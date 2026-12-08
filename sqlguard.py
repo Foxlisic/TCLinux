@@ -261,3 +261,29 @@ def table_ref(dialect: str, name: str) -> str:
         schema, rel = name.split(".", 1)
         return f"{quote_ident(dialect, schema)}.{quote_ident(dialect, rel)}"
     return quote_ident(dialect, name)
+
+
+def single_table_select(sql: str, dialect: str, db: str | None = None):
+    """Если запрос — ровно «SELECT * FROM таблица [WHERE …] [ORDER BY …] [LIMIT …]» по одной таблице,
+    вернуть её имя (как в панели), иначе None. Только для таких результатов разрешена правка строки:
+    тогда колонки результата — гарантированно настоящие колонки этой таблицы."""
+    try:
+        toks = _tokens(sql.strip().rstrip(";"), dialect)
+    except ValueError:
+        return None
+    W = [t[0] for t in toks]
+    if W[:3] != ["SELECT", "*", "FROM"]:
+        return None
+    parts, k = _name_at(toks, 3, dialect)
+    if not parts:
+        return None
+    if k < len(toks) and not (W[k] in ("WHERE", "ORDER", "LIMIT") and toks[k][1] == 0):
+        return None                                   # алиас, JOIN, запятая — уже не «одна таблица как есть»
+    if any(w in ("JOIN", "UNION", ",", "GROUP", "HAVING", "INTERSECT", "EXCEPT") and d == 0
+           for w, d, _n, _o in toks[k:]):
+        return None
+    if dialect == "mysql":
+        if len(parts) == 2 and parts[0] != db:
+            return None
+        return parts[-1]
+    return parts[-1] if len(parts) == 1 or parts[0] == "public" else f"{parts[0]}.{parts[1]}"
