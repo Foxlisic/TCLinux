@@ -28,6 +28,7 @@ DEFAULTS = {
     "splitter": 0.5,                 # доля ширины левой панели
     "last_host": "",                 # последний SFTP-хост — первым в списке
     "minimize_to_tray": True,        # «Свернуть» прячет в системный трей
+    "theme": "system",               # оформление: system — как в системе, light, dark
     "icons": "theme",                # theme — системная тема, badges — цветные метки
     "window": {"maximized": False, "width": 1100, "height": 700},
     "bookmarks": [],                 # [{"name": ..., "path": ...}]

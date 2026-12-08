@@ -24,11 +24,12 @@ from bg import run_bg
 from db_schema import SchemaWindow
 from dbfs import build_row_update
 from sqlguard import quote_ident
+from theme import C
 
 PAGE = 500                 # строк за одну порцию
 MAX_ROWS = 100_000         # потолок для запросов, которые не режутся на порции (свой LIMIT, SHOW…)
 CELL_CHARS = 300           # в ячейке — начало значения, целиком — во всплывающей подсказке
-NULL_FG = QColor("#9A9A9A")
+
 COMMIT_TIMEOUT = 60        # с: пока вопрос открыт, изменённые строки заблокированы для других — не держим долго
 
 
@@ -83,7 +84,7 @@ class ResultModel(QAbstractTableModel):
             s = show_value(v)
             return s[:5000] if len(s) > 60 else None
         if role == Qt.ForegroundRole and v is None:
-            return NULL_FG
+            return C.NULL_FG
         if role == Qt.TextAlignmentRole and isinstance(v, (int, float, decimal.Decimal)) and not isinstance(v, bool):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         return None
@@ -138,7 +139,7 @@ class CommitDialog(QDialog):
         if self.left <= 0:
             self.reject()                     # никто не ответил — откат
             return
-        self.text.setText(self.msg + f"<br><br><span style='color:#B00020'>Автоматический откат через {self.left} с</span>")
+        self.text.setText(self.msg + f"<br><br><span style='color:{C.ERROR.name()}'>Автоматический откат через {self.left} с</span>")
         self.left -= 1
 
 
@@ -214,7 +215,7 @@ class RowDialog(QDialog):
 
         self.err = QLabel()
         self.err.setWordWrap(True)
-        self.err.setStyleSheet("color:#B00020;")
+        self.err.setStyleSheet(f"color:{C.ERROR.name()};")
         self.err.hide()
         buttons = QHBoxLayout()
         if not editable and why_readonly:
@@ -295,10 +296,10 @@ class DbTableWindow(QMainWindow):
         run = QPushButton("Выполнить  (Ctrl+Enter)")
         run.clicked.connect(self.run)
         lock = QLabel("🔒 чтение; запись — только в разрешённые (Insert) таблицы, с подтверждением")
-        lock.setStyleSheet("color:#5B3A86;")
+        lock.setStyleSheet(f"color:{C.DB_TEXT.name()};")
         self.err = QLabel()
         self.err.setWordWrap(True)
-        self.err.setStyleSheet("color:#B00020;")
+        self.err.setStyleSheet(f"color:{C.ERROR.name()};")
         self.err.hide()
         top = QWidget()
         tl = QVBoxLayout(top)

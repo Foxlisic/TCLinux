@@ -79,8 +79,15 @@ def token_spans(text: str, lexer) -> dict[int, list[tuple[int, int, object]]]:
     return spans
 
 
-def style_table(name: str = "default") -> dict:
-    """{тип токена: (цвет '#rrggbb' | None, жирный, курсив)} — светлая тема pygments под белый фон."""
+def style_table(name: str | None = None) -> dict:
+    """{тип токена: (цвет '#rrggbb' | None, жирный, курсив)}. Без имени — стиль текущей темы
+    (светлая — default, тёмная — monokai), чтобы цвета читались на фоне."""
+    if name is None:
+        try:
+            from theme import C
+            name = C.PYGMENTS
+        except ImportError:                     # без Qt (тесты) — светлый
+            name = "default"
     st = get_style_by_name(name)
     res = {}
     for ttype, d in st:

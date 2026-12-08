@@ -33,6 +33,9 @@ import db_struct
 from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
+import menukeys
+import theme
+from theme import C
 from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh_shell_command,
                       terminal_command)
 from settings_dialog import SettingsDialog
@@ -44,28 +47,10 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontM
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QMenu, QSystemTrayIcon, QStackedWidget, QTabBar, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QSplitterHandle, QPushButton, QSplitter, QStyle, QToolBar,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView, QStyledItemDelegate,
+    QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget, QAbstractItemView, QStyledItemDelegate,
 )
 
-# Цвета в духе классического TC
-BG = QColor("#FFFFFF")
-FG_FILE = QColor("#000000")
-FG_DIR = QColor("#000000")
-FG_MARKED = QColor("#E00000")
-FG_HIDDEN = QColor("#8A8A8A")     # .dotfiles — серым
-ACTIVE_HDR = "#0A246A"     # синий заголовок активной панели
-CURSOR_ACTIVE = QColor("#0A246A")     # синий курсор — только в активной панели
-CURSOR_INACTIVE = QColor("#DCDCDC")   # в неактивной — светло-серый, чтобы видеть, где стоял
-MARKED_ON_CURSOR = QColor("#FFD24A")  # помеченный файл под синим курсором — жёлтым, красный там не читается
-INACTIVE_HDR = "#808080"
-REMOTE_ACTIVE_HDR = "#1E6B3A"     # заголовок панели на сервере — зелёный, а не синий
-REMOTE_INACTIVE_HDR = "#7A9A84"
-REMOTE_TAB_BG = QColor(150, 220, 160, 90)   # бледно-зелёная подложка вкладки с SSH
-DB_ACTIVE_HDR = "#5B3A86"         # панель базы данных — фиолетовая
-DB_INACTIVE_HDR = "#9A8AAE"
-DB_TAB_BG = QColor(190, 160, 230, 90)
-WRITABLE_FG = QColor("#0B6623")   # таблица, в которую разрешена запись (на этот сеанс) — тёмно-зелёная
-SYSTEM_FG = QColor("#8A8A8A")     # служебные базы (mysql, sys…)
+# Цвета в духе классического TC — в theme.C (светлая/тёмная, меняются на лету)
 
 
 def scheme(fs):
@@ -185,9 +170,9 @@ class CursorDelegate(QStyledItemDelegate):
     def initStyleOption(self, opt, index):
         super().initStyleOption(opt, index)
         fg = index.data(Qt.ForegroundRole)
-        if fg is not None and QBrush(fg).color() == FG_MARKED:
+        if fg is not None and QBrush(fg).color() == C.FG_MARKED:
             opt.palette.setColor(QPalette.HighlightedText,
-                                 MARKED_ON_CURSOR if self.panel.is_active else FG_MARKED)
+                                 C.MARKED_ON_CURSOR if self.panel.is_active else C.FG_MARKED)
 
 
 class PathEdit(QLineEdit):
@@ -515,11 +500,11 @@ class FilePanel(QFrame):
     def _paint(self, it):
         p = it.data(0, ROLE_PATH)
         if p in self.marked:
-            color = FG_MARKED
+            color = C.FG_MARKED
         elif os.path.basename(p).startswith("."):
-            color = FG_HIDDEN
+            color = C.FG_HIDDEN
         else:
-            color = FG_FILE
+            color = C.FG_FILE
         for c in range(5):
             it.setForeground(c, QBrush(color))
 
@@ -552,14 +537,15 @@ class FilePanel(QFrame):
     # ---------- активность ----------
     def _update_header(self):
         if self.fs.local:
-            color = ACTIVE_HDR if self.is_active else INACTIVE_HDR
+            color = C.ACTIVE_HDR if self.is_active else C.INACTIVE_HDR
         elif scheme(self.fs) == "db":
-            color = DB_ACTIVE_HDR if self.is_active else DB_INACTIVE_HDR
+            color = C.DB_ACTIVE_HDR if self.is_active else C.DB_INACTIVE_HDR
         else:
-            color = REMOTE_ACTIVE_HDR if self.is_active else REMOTE_INACTIVE_HDR
+            color = C.REMOTE_ACTIVE_HDR if self.is_active else C.REMOTE_INACTIVE_HDR
+        color = color.name()
         if self.header.editing:              # режим правки — обычное поле ввода
-            self.header.setStyleSheet(f"QLineEdit {{ background:white; color:black; font-weight:bold;"
-                                      f" border:2px solid {color}; padding:1px 3px; }}")
+            self.header.setStyleSheet(f"QLineEdit {{ background:{C.BG.name()}; color:{C.TEXT.name()};"
+                                      f" font-weight:bold; border:2px solid {color}; padding:1px 3px; }}")
         else:
             self.header.setStyleSheet(f"QLineEdit {{ background:{color}; color:white; font-weight:bold;"
                                       f" border:none; padding:3px 5px; }}")
@@ -570,15 +556,15 @@ class FilePanel(QFrame):
         # Цвет курсора задаём для обеих групп палитры: Active (фокус в панели) и Inactive
         # (фокус ушёл, например, в командную строку) — активная панель остаётся синей в любом случае.
         pal = self.tree.palette()
-        hl = CURSOR_ACTIVE if active else CURSOR_INACTIVE
-        txt = QColor("white") if active else QColor("black")
+        hl = C.CURSOR_ACTIVE if active else C.CURSOR_INACTIVE
+        txt = C.CURSOR_ACTIVE_TEXT if active else C.CURSOR_INACTIVE_TEXT
         for group in (QPalette.Active, QPalette.Inactive):
             pal.setColor(group, QPalette.Highlight, hl)
             pal.setColor(group, QPalette.HighlightedText, txt)
         for group in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
-            pal.setColor(group, QPalette.Base, QColor("white"))      # белый фон, как в TC, а не серый темы
-            pal.setColor(group, QPalette.AlternateBase, QColor("white"))
-            pal.setColor(group, QPalette.Text, QColor("black"))
+            pal.setColor(group, QPalette.Base, C.BG)       # белый (в тёмной — тёмный) фон, а не серый темы
+            pal.setColor(group, QPalette.AlternateBase, C.BG)
+            pal.setColor(group, QPalette.Text, C.TEXT)
         self.tree.setPalette(pal)
         self.tree.viewport().update()
 
@@ -787,13 +773,13 @@ class DbPanel(FilePanel):
 
     def _paint(self, it):
         if it.data(0, ROLE_PATH) in self.marked:
-            color = FG_MARKED
+            color = C.FG_MARKED
         elif it.data(0, ROLE_WRITABLE):
-            color = WRITABLE_FG
+            color = C.WRITABLE_FG
         elif it.data(0, Qt.UserRole + 5):
-            color = SYSTEM_FG
+            color = C.SYSTEM_FG
         else:
-            color = FG_FILE
+            color = C.FG_FILE
         for c in range(5):
             it.setForeground(c, QBrush(color))
 
@@ -866,7 +852,7 @@ class TabBar(QTabBar):
         for i in range(self.count()):
             panel = self.tabData(i)
             if panel is not None and not panel.fs.local:
-                bg = DB_TAB_BG if scheme(panel.fs) == "db" else REMOTE_TAB_BG
+                bg = C.DB_TAB_BG if scheme(panel.fs) == "db" else C.REMOTE_TAB_BG
                 p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), bg)
         p.end()
 
@@ -1140,29 +1126,59 @@ class MainWindow(QMainWindow):
         self.watch_timer.start(1500)
 
     def _build_menu(self):
+        """Главное меню. Alt (нажать и отпустить) — фокус в меню (стиль theme.AltNavStyle),
+        дальше стрелки/Enter/Esc или подчёркнутая буква — в любой раскладке (LayoutMnemonics).
+        Клавиши у пунктов в основном подписи: сами F5, Ctrl+R… ловятся окном, а здесь контекст
+        WidgetShortcut (срабатывает, лишь пока открыто само меню) — чтобы не было двойного срабатывания.
+        Ctrl+L/F/B, Ctrl+Shift+F есть только в меню — у них own=True."""
         mb = self.menuBar()
-        for name in ["Файлы", "Выделение"]:
-            mb.addMenu(name)
-        m = mb.addMenu("Команды")
-        a = m.addAction("Терминал", self.op_terminal)
-        a.setShortcut(QKeySequence("Ctrl+C"))
-        a.setShortcutContext(Qt.WidgetShortcut)    # подпись в меню; сама клавиша ловится в списке файлов
-        m.addAction("Редактировать путь", lambda: self.active.header.start_edit()).setShortcut(QKeySequence("Ctrl+L"))
-        m = mb.addMenu("Сеть")
-        a = m.addAction("Подключиться по SFTP…", self.op_connect)
-        a.setShortcut(QKeySequence("Ctrl+F"))
-        a = m.addAction("Отключиться", self.op_disconnect)
-        a.setShortcut(QKeySequence("Ctrl+Shift+F"))
+
+        def add(menu, title, fn, key=None, own=False):
+            """own=True — клавиша живёт только здесь (окно её больше нигде не ловит)."""
+            a = menu.addAction(title, lambda _=False: fn())
+            if key:
+                a.setShortcut(QKeySequence(key))
+                if not own:
+                    a.setShortcutContext(Qt.WidgetShortcut)
+            return a
+
+        m = mb.addMenu("&Файлы")
+        add(m, "&Просмотр", self.op_view, "F3")
+        add(m, "П&равка", self.op_edit, "F4")
+        add(m, "&Новый файл…", self.op_new_file, "Shift+F4")
         m.addSeparator()
-        a = m.addAction("Открыть базу данных…", self.op_db_open)
-        a.setShortcut(QKeySequence("Ctrl+B"))
-        m.addAction("Базы данных…", self.op_db_conns)
-        mb.addMenu("Вид")
-        m = mb.addMenu("Конфигурация")
-        m.addAction("Настройки…", self.op_settings)
-        mb.addMenu("Запуск")
-        m = mb.addMenu("Справка")
-        m.addAction("О программе", lambda: QMessageBox.about(
+        add(m, "&Копировать…", lambda: self.op_transfer(move=False), "F5")
+        add(m, "П&еремещение…", lambda: self.op_transfer(move=True), "F6")
+        add(m, "Переименов&ать…", self.op_rename, "Shift+F6")
+        add(m, "Создать &каталог…", self.op_mkdir, "F7")
+        add(m, "&Удалить в корзину…", self.op_delete, "F8")
+        add(m, "Удалить &навсегда…", lambda: self.op_delete(permanent=True), "Shift+F8")
+        m.addSeparator()
+        add(m, "В&ыход", self.close, "Alt+F4")
+        mb.addMenu("&Выделение").setEnabled(False)
+        m = mb.addMenu("&Команды")
+        add(m, "&Терминал", self.op_terminal, "Ctrl+C")
+        add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
+        add(m, "&Закладки…", self.op_bookmarks, "Ctrl+D")
+        add(m, "П&оменять панели местами", self.op_swap, "Ctrl+U")
+        m = mb.addMenu("&Сеть")
+        add(m, "&Подключиться по SFTP…", self.op_connect, "Ctrl+F", own=True)
+        add(m, "&Отключиться", self.op_disconnect, "Ctrl+Shift+F", own=True)
+        m.addSeparator()
+        add(m, "Открыть &базу данных…", self.op_db_open, "Ctrl+B", own=True)
+        add(m, "Базы &данных…", self.op_db_conns)
+        add(m, "&Схема базы", self.op_db_schema, "F1")
+        m = mb.addMenu("В&ид")
+        add(m, "&Перечитать панель", lambda: self.active.reload(), "Ctrl+R")
+        add(m, "&Скрытые .файлы", lambda: self.a_hidden.toggle(), "Ctrl+H")
+        m.addSeparator()
+        add(m, "&Новая вкладка", self.op_new_tab, "Ctrl+T")
+        add(m, "&Закрыть вкладку", lambda: self.active.side.close_tab(self.active.side.bar.currentIndex()), "Ctrl+W")
+        m = mb.addMenu("К&онфигурация")
+        add(m, "&Настройки…", self.op_settings)
+        mb.addMenu("&Запуск").setEnabled(False)
+        m = mb.addMenu("Спр&авка")
+        add(m, "&О программе", lambda: QMessageBox.about(
             self, f"О программе {APP_NAME}",
             f"<b>{APP_NAME} {__version__}</b><br><br>Двухпанельный файловый менеджер для Linux "
             "в духе Total Commander: локальные файлы, SFTP, базы данных MySQL/PostgreSQL.<br><br>"
@@ -1267,6 +1283,26 @@ class MainWindow(QMainWindow):
             self.tray.setVisible(self.settings["minimize_to_tray"])
         for p in self.all_panels():
             p.set_font(self.panel_font())
+        if self.settings["theme"] != theme.current_mode():
+            self.retheme()
+
+    def retheme(self):
+        """Применить тему из настроек на лету: палитра, наши цвета, перекраска панелей и окон."""
+        app = QApplication.instance()
+        theme.apply(app, self.settings["theme"])
+        for p in self.all_panels():
+            p.set_active(p.is_active)           # курсор, фон, заголовок
+            it = QTreeWidgetItemIterator(p.tree)
+            while it.value():
+                if it.value().data(0, ROLE_SORT) != "..":
+                    p._paint(it.value())
+                it += 1
+        for side in (self.lside, self.rside):
+            side.bar.update()
+        for w in app.topLevelWidgets():         # открытые F3, таблицы БД, схемы
+            fn = getattr(w, "retheme", None)
+            if fn and w is not self:
+                fn()
 
     # ---------- окно: запоминаем распахнутость и размер ----------
     def restore_window(self):
@@ -2220,18 +2256,19 @@ def main():
     app.setDesktopFileName("tclinux")    # Wayland связывает окно с tclinux.desktop (иконка в доке)
     app.setWindowIcon(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tclinux.svg")))
     app.setQuitOnLastWindowClosed(False)   # иначе закрытие F3-окна при спрятанном главном завершит программу
-    # Белые поля ввода и списки во всех окнах (тема рисует их серыми — выглядят заблокированными).
-    # Группу Disabled не трогаем: заблокированные поля должны остаться серыми.
-    pal = app.palette()
-    for g in (QPalette.Active, QPalette.Inactive):
-        pal.setColor(g, QPalette.Base, QColor("white"))
-        pal.setColor(g, QPalette.AlternateBase, QColor("#F6F6F6"))
-        pal.setColor(g, QPalette.Text, QColor("black"))
-    app.setPalette(pal)
+    settings = Settings()
+    # тема (светлая/тёмная/как в системе) и Alt → меню; до создания окон — чтобы сразу в нужных цветах
+    theme.apply(app, settings.get("theme", "system"))
+    menukeys.LayoutMnemonics.install(app)  # буквы в меню — в любой раскладке
     # пути из командной строки открываются вместо сохранённых вкладок этой стороны
     left = sys.argv[1] if len(sys.argv) > 1 else None
     right = sys.argv[2] if len(sys.argv) > 2 else None
-    w = MainWindow(left, right, Settings())
+    w = MainWindow(left, right, settings)
+    try:                                   # Qt 6.5+: система сменила светлую/тёмную — следуем, если «как в системе»
+        app.styleHints().colorSchemeChanged.connect(
+            lambda _s: theme.current_mode() == "system" and w.retheme())
+    except AttributeError:
+        pass
     w.restore_window()
     sys.exit(app.exec())
 

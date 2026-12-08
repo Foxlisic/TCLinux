@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from dbconf import KINDS, DbConn, check_unique
+from theme import C
 
 NO_SSH = "(напрямую, без SSH)"
 
@@ -29,7 +30,7 @@ class DbConnectionsDialog(QDialog):
         banner = QLabel("🔒 Все подключения открываются <b>только на чтение</b> — это проверяет сама база. "
                         "Запись можно будет включить вручную, по одной таблице и только до конца сеанса.")
         banner.setWordWrap(True)
-        banner.setStyleSheet("background:#EAF4EA; border:1px solid #9CC79C; padding:6px;")
+        banner.setStyleSheet(f"background:{C.BANNER_BG.name()}; border:1px solid {C.BANNER_BORDER.name()}; padding:6px;")
 
         # --- список ---
         self.list = QListWidget()

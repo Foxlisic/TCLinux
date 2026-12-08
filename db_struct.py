@@ -26,6 +26,7 @@ import syntax
 from bg import run_bg
 from version import __version__
 from viewer import TokenHighlighter
+from theme import C
 
 BIG_ROWS = 1_000_000
 BIG_BYTES = 1 << 30
@@ -82,7 +83,7 @@ class PlanDialog(QDialog):
                 self._hl_php = TokenHighlighter(self.php.document(), syntax.token_spans(php, lx), syntax.style_table())
         self.warn = QLabel()
         self.warn.setWordWrap(True)
-        self.warn.setStyleSheet("color:#B00020;")
+        self.warn.setStyleSheet(f"color:{C.ERROR.name()};")
         self.online = None
         lay = QVBoxLayout(self)
         size = []

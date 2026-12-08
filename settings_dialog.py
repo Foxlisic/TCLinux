@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout)
 
+import theme
 from settings import auto_editor, find_terminal
 
 
@@ -61,6 +62,12 @@ class SettingsDialog(QDialog):
         vrow, self.vfont, self.vsize = font_row(settings["viewer_font"], settings["viewer_font_size"], True)
         g2 = QGroupBox("Вид")
         l2 = QFormLayout(g2)
+        self.theme = QComboBox()
+        for key, title in theme.MODES:
+            self.theme.addItem(title, key)
+        self.theme.setCurrentIndex(max(0, self.theme.findData(settings.get("theme", "system"))))
+        self.theme.setToolTip("«Как в системе» — следует за светлой/тёмной темой рабочего стола")
+        l2.addRow("Тема:", self.theme)
         l2.addRow("Панели:", prow)
         l2.addRow("Просмотр (F3):", vrow)
         self.icons = QComboBox()
@@ -110,6 +117,7 @@ class SettingsDialog(QDialog):
             "panel_font_size": self.psize.value(),
             "viewer_font": self.vfont.currentFont().family(),
             "viewer_font_size": self.vsize.value(),
+            "theme": self.theme.currentData(),
             "icons": self.icons.currentData(),
             "log_name": self.log_name.text().strip(),
             "minimize_to_tray": self.tray.isChecked(),

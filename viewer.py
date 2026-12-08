@@ -17,12 +17,11 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QInputDialog, QMainWindow,
                                QPlainTextEdit, QStackedWidget, QTextBrowser)
 
 import syntax
+from theme import C
 
 TEXT_LIMIT = 8 << 20
 DEFAULT_SIZE = 12                     # Ctrl+0
-INLINE_CODE_BG = QColor("#ECECEC")    # `такие` фрагменты в markdown
-CODE_BLOCK_BG = QColor("#F5F5F5")     # блоки ``` ```
-CODE_BORDER = QColor("#E0E0E0")
+# цвета подложек кода, hex-вида и т.п. — в theme.C (светлая/тёмная)
 CODE_PADDING = 10                     # внутренний отступ блока кода, px
 INLINE_PAD = "\u2009"                 # тонкий пробел по краям `инлайн-кода`
 ENCODINGS = ["utf-8", "cp1251", "cp866", "koi8-r", "latin-1"]
@@ -31,11 +30,12 @@ RU_FREQ = set("оеаинтсрвлОЕАИНТСРВЛ")   # частые ру�
 
 
 def make_white(w):
-    """Белый фон и чёрный текст во всех состояниях окна — независимо от (серой) темы."""
+    """Фон и текст темы (белый/чёрный или тёмный/светлый) во всех состояниях окна —
+    иначе системная тема рисует неактивное окно серым."""
     pal = w.palette()
     for g in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
-        pal.setColor(g, QPalette.Base, QColor("white"))
-        pal.setColor(g, QPalette.Text, QColor("black"))
+        pal.setColor(g, QPalette.Base, C.BG)
+        pal.setColor(g, QPalette.Text, C.TEXT)
     w.setPalette(pal)
 
 
@@ -166,8 +166,8 @@ class HexView(QAbstractScrollArea):
     def paintEvent(self, _e):
         p = QPainter(self.viewport())
         pal = self.palette()
-        fg, dim, asc_c = pal.text().color(), QColor("#808080"), QColor("#0050A0")
-        hl = QColor("#FFE070")
+        fg, dim, asc_c = pal.text().color(), C.HEX_DIM, C.HEX_ASCII
+        hl = C.FOUND_BG
         x_hex = 4 + (self.offw + 2) * self.cw
         x_asc = x_hex + (self.BPL * 3 + 2) * self.cw
         first = self.verticalScrollBar().value()
@@ -314,10 +314,10 @@ class ViewerWindow(QMainWindow):
 
     def _build_menu(self):
         mb = self.menuBar()
-        m = mb.addMenu("Файл")
+        m = mb.addMenu("&Файл")
         self._act(m, "Закрыть", ["Esc", "F10"], self.close)
 
-        m = mb.addMenu("Вид")
+        m = mb.addMenu("&Вид")
         g = QActionGroup(self)
         self.a_text = self._act(m, "Текст", ["1"], lambda: self.set_mode("text"), True)
         # «2» — «красивый» вид: для кода подсветка, для остального — markdown
@@ -334,7 +334,7 @@ class ViewerWindow(QMainWindow):
         self._act(m, "Мельче", ["Ctrl+-"], lambda: self.zoom(-1))
         self._act(m, f"Обычный размер ({DEFAULT_SIZE} pt)", ["Ctrl+0"], lambda: self.zoom(0))
 
-        m = mb.addMenu("Кодировка")
+        m = mb.addMenu("&Кодировка")
         g = QActionGroup(self)
         self.enc_actions = {}
         for i, enc in enumerate(ENCODINGS):
@@ -343,10 +343,22 @@ class ViewerWindow(QMainWindow):
             self.enc_actions[enc] = a
         self.enc_actions[self.encoding].setChecked(True)
 
-        m = mb.addMenu("Поиск")
+        m = mb.addMenu("&Поиск")
         self._act(m, "Найти…", ["F7", "Ctrl+F"], self.find)
         self._act(m, "Найти далее", ["F3"], lambda: self.find_next(False))
         self._act(m, "Найти назад", ["Shift+F3"], lambda: self.find_next(True))
+
+    def retheme(self):
+        """Сменилась тема: перекрасить фон и заново построить «красивые» виды (подложки, подсветка)."""
+        for w in (self.text, self.md, self.code, self.hexv):
+            make_white(w)
+        cur = self.stack.currentWidget()
+        pos = cur.verticalScrollBar().value() if hasattr(cur, "verticalScrollBar") else 0
+        self.md_loaded_as = self.code_loaded_as = None
+        self.set_mode(self.mode)
+        if hasattr(cur, "verticalScrollBar"):
+            cur.verticalScrollBar().setValue(pos)
+        self.hexv.viewport().update()
 
     # ---------- режимы ----------
     def set_mode(self, mode):
@@ -423,7 +435,7 @@ class ViewerWindow(QMainWindow):
     @staticmethod
     def _pad_inline(cur, start, n):
         cfmt = QTextCharFormat()
-        cfmt.setBackground(INLINE_CODE_BG)
+        cfmt.setBackground(C.INLINE_CODE_BG)
         cur.setPosition(start)
         cur.setPosition(start + n, QTextCursor.KeepAnchor)
         cur.mergeCharFormat(cfmt)
@@ -453,9 +465,9 @@ class ViewerWindow(QMainWindow):
                     cur.setPosition(b.position() + col + n, QTextCursor.KeepAnchor)
                     cur.mergeCharFormat(f)
         ff = QTextFrameFormat()
-        ff.setBackground(CODE_BLOCK_BG)
+        ff.setBackground(C.CODE_BLOCK_BG)
         ff.setBorder(1)
-        ff.setBorderBrush(CODE_BORDER)
+        ff.setBorderBrush(C.CODE_BORDER)
         ff.setBorderStyle(QTextFrameFormat.BorderStyle_Solid)
         ff.setPadding(CODE_PADDING)
         ff.setTopMargin(2)
