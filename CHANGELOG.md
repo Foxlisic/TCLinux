@@ -14,6 +14,7 @@
 - README: раздел «Установка» — какие пакеты нужны, зачем, и как ставить (venv или apt);
   добавлен `requirements.txt`.
 - RPM для Fedora: `packaging/build-rpm.sh` (на Fedora или в контейнере `--podman`).
+- .deb для Debian 13+ / Ubuntu 25.04+: `packaging/build-deb.sh`.
 
 ## [1.1.0] — 2026-12-08
 

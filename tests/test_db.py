@@ -161,8 +161,16 @@ try: dbdrv.open_session(pg, "pw", "h", 1, drivers={"postgres": mod}); assert 0
 except dbdrv.ReadOnlyNotConfirmed: pass
 assert made[0].closed
 # нет драйвера — понятная ошибка с подсказкой
-try: dbdrv.open_session(my, "pw", "h", 1); assert 0
-except dbdrv.DriverMissing as e: assert "pip install pymysql" in str(e)
+# None в sys.modules = «модуля нет» для import, даже если pymysql на машине стоит
+# (иначе тест полез бы на настоящий сервер «h»)
+_saved = sys.modules.get("pymysql", ...)
+sys.modules["pymysql"] = None
+try:
+    try: dbdrv.open_session(my, "pw", "h", 1); assert 0
+    except dbdrv.DriverMissing as e: assert "pip install pymysql" in str(e)
+finally:
+    if _saved is ...: del sys.modules["pymysql"]
+    else: sys.modules["pymysql"] = _saved
 # ---------- запрос из консоли: USE, проверка режима после, отмена ----------
 mod, made = driver()
 s = dbdrv.open_session(my, "pw", "h", 1, drivers={"mysql": mod})

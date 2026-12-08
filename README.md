@@ -27,7 +27,7 @@ python3 -m venv ~/.venvs/tclinux
 PYTHON=~/.venvs/tclinux/bin/python ./install.sh        # ярлык — с этим python
 ```
 
-**Вариант 2 — пакеты дистрибутива** (Debian 13+ / Ubuntu 24.04+):
+**Вариант 2 — пакеты дистрибутива** (Debian 13+ / Ubuntu 25.04+; в Ubuntu 24.04 PySide6 в репозитории нет — там venv):
 
 ```bash
 sudo apt install python3-pyside6.qtwidgets python3-pygments python3-paramiko \
@@ -51,6 +51,17 @@ packaging/build-rpm.sh --podman   # на любом Linux — в контейн�
 команда — `tclinux`, ярлык — в меню. Файловым менеджером по умолчанию:
 `xdg-mime default tclinux.desktop inode/directory`. Удалить: `sudo dnf remove tclinux`.
 Версия пакета берётся из `version.py`; при сборке гоняются тесты.
+
+**Вариант 4 — .deb для Debian 13+ / Ubuntu 25.04+** (Mint, Pop!_OS и т.п. на той же базе):
+
+```bash
+packaging/build-deb.sh                          # нужен только dpkg-deb, root не нужен
+sudo apt install ./dist/tclinux_*_all.deb       # apt подтянет PySide6 и остальное
+```
+
+Драйверы БД — по желанию: `sudo apt install python3-pymysql python3-psycopg`. Удалить: `sudo apt remove tclinux`.
+Байткод собирается при установке под системный python и убирается при удалении. В Ubuntu 24.04
+пакет не встанет — нет `python3-pyside6.*`; там вариант 1.
 
 ## Запуск
 
