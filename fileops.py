@@ -25,8 +25,7 @@ OVERWRITE, OVERWRITE_ALL, SKIP, SKIP_ALL, CANCEL = (
     "overwrite", "overwrite_all", "skip", "skip_all", "cancel")
 
 
-class Cancelled(Exception):
-    pass
+from errors import Cancelled  # noqa: E402,F401 — здесь его всегда и искали: fileops.Cancelled
 
 
 class OpError(Exception):

@@ -9,6 +9,7 @@
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -22,7 +23,8 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, Q
 
 import plugin_api
 from bg import run_bg
-from plugin_api import API_VERSION, RESERVED_KEYS, Context, PluginAPI, format_error, hold_script
+from plugin_api import (API_VERSION, RESERVED_KEYS, Context, PluginAPI, Progress, format_error, hold_script,
+                        match_suffix)
 from settings import ssh_shell_command, terminal_command
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,6 +39,7 @@ class Plugin:
         self.folder, self.builtin = folder, builtin
         self.id = os.path.basename(folder)
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
+        self.archives, self.open_hooks = [], []
 
     @property
     def name(self):
@@ -120,8 +123,15 @@ class Host:
     def other_panel(self):
         return self.main.other()
 
-    def run_bg(self, title, fn):
+    def run_bg(self, title, fn, progress=False):
+        if progress:                     # плагину — только begin/progress/cancelled, не весь внутренний ui
+            return run_bg(self.main, title, lambda ui: fn(Progress(ui)), delay=0.3)
         return run_bg(self.main, title, lambda ui: fn(), delay=0.3)
+
+    def color(self, name):
+        from theme import C
+        return {"text": C.TEXT, "bg": C.BG, "hint": C.HINT, "error": C.ERROR, "ok": C.WRITABLE_FG,
+                "accent": C.ACTIVE_HDR}[name].name()
 
     def message(self, kind, text):
         if kind == "ask":
@@ -186,6 +196,7 @@ class PluginManager:
                 traceback.print_exc()
                 continue
             p.commands = api.commands
+            p.archives, p.open_hooks = api.archives, api.open_hooks
             for c in api.commands:
                 self._add(p, c, taken)
         self.menu.addSeparator()
@@ -208,6 +219,38 @@ class PluginManager:
                 self.main.addAction(a)                      # клавиша работает в любом месте окна
         self.menu.addAction(a)
         self.actions.append(a)
+
+    # ---------- архивы и «открыть файл» ----------
+    def archive_format(self, name: str):
+        """Формат архива по имени файла: самый длинный подходящий суффикс среди включённых плагинов."""
+        best, best_len = None, 0
+        for p in self.plugins:
+            for f in p.archives:
+                suf = match_suffix(name, f.suffixes)
+                if suf and len(suf) > best_len:
+                    best, best_len = f, len(suf)
+        return best
+
+    def try_open(self, panel, path: str) -> bool:
+        """Хуки «открыть файл»: True — плагин забрал файл. Упал — ошибка в окно, файл не открываем."""
+        name = posixpath.basename(path)
+        for p in self.plugins:
+            for h in p.open_hooks:
+                if not match_suffix(name, h.suffixes):
+                    continue
+                try:
+                    ctx = Context(self.host, self.store(p.id), self.main.save_settings, panel=panel)
+                    if h.fn(ctx, path):
+                        return True
+                except plugin_api.PluginError as e:
+                    QMessageBox.warning(self.main, name, str(e))
+                    return True
+                except Exception as e:                          # noqa: BLE001
+                    traceback.print_exc()
+                    QMessageBox.warning(self.main, "Ошибка плагина",
+                                        f"Плагин «{p.id}», открытие «{name}»:\n\n{format_error(e)}")
+                    return True
+        return False
 
     def run(self, c):
         p = self.main.active
@@ -239,6 +282,9 @@ class PluginManager:
             text = f"{p.name} {ver} — {src}"
             if p.meta.get("description"):
                 text += f"\n    {p.meta['description']}"
+            fmts = [f.title for f in p.archives] + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks]
+            if fmts:
+                text += "\n    " + "; ".join(fmts)
             if p.commands:
                 text += "\n    " + "; ".join(c.title.replace("&", "") + (f" [{c.key}]" if c.key else "")
                                              for c in p.commands)

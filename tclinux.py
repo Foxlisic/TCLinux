@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 import time
 from datetime import datetime
 
@@ -33,7 +34,10 @@ import db_struct
 from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
+import arcfs
+import plugin_api
 import menukeys
+from arcfs import ArchiveFS
 import plugins
 import theme
 from theme import C
@@ -303,13 +307,18 @@ class FilePanel(QFrame):
         if entries is None:
             return
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
+        left_archive = scheme(self.fs) == "arc" and fs is not self.fs
         self.fs, self.path = fs, path
+        if left_archive:                          # ушли из архива — может, его пора закрыть
+            w = self.window()
+            if hasattr(w, "gc_archives"):
+                QTimer.singleShot(0, w.gc_archives)
         self.marked = set()
         self.tree.setSortingEnabled(False)
         self.tree.clear()
         self.tree.setHeaderLabels(self._headers(path))
 
-        if path != "/":
+        if path != "/" or scheme(fs) == "arc":    # из корня архива «..» ведёт туда, где он лежит
             up = FileItem(["[..]", "", "<DIR>", "", ""])
             up.setIcon(COL_NAME, self.icon_up)
             up.setData(0, ROLE_PATH, posixpath.dirname(path))
@@ -360,8 +369,8 @@ class FilePanel(QFrame):
     def _fetch(self, fs, path):
         """Записи каталога или None (ошибку уже показали / пользователь отменил)."""
         try:
-            if fs.local:
-                return fs.listdir(path)           # локально — мгновенно, без потока
+            if fs.local or scheme(fs) == "arc":
+                return fs.listdir(path)           # локально и в архиве (индекс в памяти) — мгновенно
             # сервер — в фоне; «Отмена» просто перестаёт ждать
             return run_bg(self.window(), f"Чтение {fs.uri(path)}",
                           lambda ui: fs.listdir(path), delay=0.3, abandon=True)
@@ -447,15 +456,14 @@ class FilePanel(QFrame):
             self.go_up()
         elif item.data(0, ROLE_ISDIR):
             self.load(p)
-        elif not self.fs.local:
-            self.window().open_remote(self.fs, p, editor=False)
         else:
-            try:
-                subprocess.Popen(["xdg-open", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except FileNotFoundError:
-                QMessageBox.information(self, "TCLinux", "xdg-open не найден")
+            self.window().open_file(self, p)     # плагины → архив как папка → приложение системы
 
     def go_up(self):
+        if self.path == "/" and isinstance(self.fs, ArchiveFS):
+            a = self.fs                           # из корня архива — в каталог, где он лежит, курсор на нём
+            self.load(posixpath.dirname(a.outer_path), select=posixpath.basename(a.outer_path), fs=a.outer_fs)
+            return
         if self.path != "/":
             old = posixpath.basename(self.path)
             self.load(posixpath.dirname(self.path), select=old)
@@ -541,6 +549,8 @@ class FilePanel(QFrame):
             color = C.ACTIVE_HDR if self.is_active else C.INACTIVE_HDR
         elif scheme(self.fs) == "db":
             color = C.DB_ACTIVE_HDR if self.is_active else C.DB_INACTIVE_HDR
+        elif scheme(self.fs) == "arc":
+            color = C.ARC_ACTIVE_HDR if self.is_active else C.ARC_INACTIVE_HDR
         else:
             color = C.REMOTE_ACTIVE_HDR if self.is_active else C.REMOTE_INACTIVE_HDR
         color = color.name()
@@ -853,7 +863,7 @@ class TabBar(QTabBar):
         for i in range(self.count()):
             panel = self.tabData(i)
             if panel is not None and not panel.fs.local:
-                bg = C.DB_TAB_BG if scheme(panel.fs) == "db" else C.REMOTE_TAB_BG
+                bg = {"db": C.DB_TAB_BG, "arc": C.ARC_TAB_BG}.get(scheme(panel.fs), C.REMOTE_TAB_BG)
                 p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), bg)
         p.end()
 
@@ -937,6 +947,8 @@ class PanelSide(QWidget):
         self.stack.removeWidget(p)
         p.deleteLater()
         self.bar.setVisible(self.bar.count() > 1)
+        if scheme(p.fs) == "arc":
+            QTimer.singleShot(0, self.main.gc_archives)
 
     def close_others(self, i):
         keep = self.bar.tabData(i)
@@ -962,7 +974,12 @@ class PanelSide(QWidget):
         self._label(p)
 
     def state(self):
-        return [{"path": p.uri(), "name": p.tab_name} for p in self.panels()], self.bar.currentIndex()
+        def where(p):
+            if isinstance(p.fs, ArchiveFS):       # внутрь архива при запуске не лезем — каталог, где он лежит
+                outer = p.fs.chain()[1]
+                return outer.outer_fs.uri(posixpath.dirname(outer.outer_path))
+            return p.uri()
+        return [{"path": where(p), "name": p.tab_name} for p in self.panels()], self.bar.currentIndex()
 
     # ---------- внутреннее ----------
     def _label(self, p):
@@ -970,7 +987,9 @@ class PanelSide(QWidget):
         self.bar.setTabText(i, (p.tab_name or posixpath.basename(p.path) or "/").replace("&", "&&"))
         self.bar.setTabToolTip(i, p.uri())
         self.bar.setTabIcon(i, QIcon() if p.fs.local else
-                            self.main.db_icons()["db"] if scheme(p.fs) == "db" else self.main.remote_icon())
+                            self.main.db_icons()["db"] if scheme(p.fs) == "db" else
+                            self.main.icons.for_file(p.fs.outer_path, 0o100644) if scheme(p.fs) == "arc" else
+                            self.main.remote_icon())
         self.bar.update()                         # перерисовать подложку
 
     def _on_path(self, p):
@@ -1110,6 +1129,8 @@ class MainWindow(QMainWindow):
         self._shortcut("F1", self.op_db_schema)
         # Ctrl+R — как в TC: перечитать активную панель (на сервере — в фоне, курсор и пометки сохраняются)
         self._shortcut("Ctrl+R", lambda: self.active.reload())
+        self._shortcut("Shift+Return", self.op_open_external)
+        self._shortcut("Shift+Enter", self.op_open_external)
 
         central = QWidget()
         lay = QVBoxLayout(central)
@@ -1402,6 +1423,9 @@ class MainWindow(QMainWindow):
         for side, key in ((self.lside, "left"), (self.rside, "right")):
             self.settings["tabs"][key], self.settings["tabs"][f"{key}_current"] = side.state()
         self.save_settings()
+        for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS)]:
+            REGISTRY.remove(afs)
+            afs.close()
         if self.tray:
             self.tray.hide()
         super().closeEvent(e)
@@ -1468,6 +1492,9 @@ class MainWindow(QMainWindow):
     def op_terminal(self):
         """Терминал в каталоге активной панели; для панели на сервере — ssh туда же."""
         if not self.files_only("Терминал"):
+            return
+        if scheme(self.active.fs) == "arc":
+            self.statusBar().showMessage("Внутри архива терминал не открыть — выйди из него («..»)", 5000)
             return
         a = self.active
         try:
@@ -1577,6 +1604,132 @@ class MainWindow(QMainWindow):
                                      rmtime=e.mtime, rsize=e.size)
         return local
 
+    # ---------- открыть файл: плагины → архив как папка → приложение системы ----------
+    def open_file(self, panel, path):
+        """Enter / двойной клик по файлу."""
+        if self.plugins.try_open(panel, path):
+            return
+        fmt = self.plugins.archive_format(posixpath.basename(path))
+        if fmt is not None:
+            afs = self.mount_archive(panel.fs, path, fmt)
+            if afs is not None:
+                panel.load("/", fs=afs)
+                self.archive_status(afs)
+            return
+        self.open_external(panel.fs, path)
+
+    def open_external(self, fs, path):
+        """Приложением системы (xdg-open). С сервера — копия с заливкой правок обратно,
+        из архива — просто временная копия (обратно писать некуда)."""
+        if getattr(fs, "readonly", False):
+            local = self.fetch_remote(fs, path, watch=False)
+            if local:
+                subprocess.Popen(["xdg-open", local], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                self.statusBar().showMessage(f"{posixpath.basename(path)} открыт из временной копии (архив — "
+                                             "только чтение, правки туда не попадут)", 6000)
+            return
+        if not fs.local:
+            self.open_remote(fs, path, editor=False)
+            return
+        try:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except FileNotFoundError:
+            QMessageBox.information(self, "TCLinux", "xdg-open не найден")
+
+    def op_open_external(self):
+        """Shift+Enter: файл — приложением системы, даже если это архив (Enter зайдёт внутрь)."""
+        if scheme(self.active.fs) == "db":
+            return
+        it = self.active.tree.currentItem()
+        if it and not it.data(0, ROLE_ISDIR):
+            self.open_external(self.active.fs, it.data(0, ROLE_PATH))
+
+    def mount_archive(self, fs, path, fmt):
+        """Открыть архив fs:path форматом fmt -> ArchiveFS (уже открытый — тот же объект) или None."""
+        prefix = "arc:" + fs.uri(path) + "#"
+        afs = REGISTRY.find(prefix)
+        if isinstance(afs, ArchiveFS) and not afs.closed:
+            return afs
+        name = posixpath.basename(path)
+        local_copy = None
+        if fs.local:
+            local = path
+        else:                                   # с сервера или из другого архива — сначала копия на диск
+            local = local_copy = self.fetch_remote(fs, path, watch=False)
+            if not local:
+                return None
+
+        def work(ui):
+            ui.begin(f"Открытие {name}", 0)
+            reader = fmt.open(local)
+            afs = ArchiveFS(reader, fs, path, fmt.title)
+            try:
+                afs.build_index(cancel=ui.cancel.is_set,
+                                progress=lambda n: ui.progress(f"{name}: прочитано элементов {n}", 0, 0))
+            except BaseException:
+                afs.close()
+                raise
+            return afs
+
+        try:
+            afs = self.bg(f"Открытие {name}", work)
+        except fileops.Cancelled:
+            return None
+        except Exception as e:                   # noqa: BLE001 — читатель архива — код плагина
+            traceback.print_exc()
+            QMessageBox.warning(self, "TCLinux", f"Не удалось открыть архив {fs.uri(path)}\n\n"
+                                f"{getattr(e, 'strerror', None) or plugin_api.format_error(e)}")
+            return None
+        afs.local_copy = local_copy
+        REGISTRY.add(afs.prefix, afs)
+        return afs
+
+    def archive_status(self, afs):
+        msg = f"{afs.title}: {afs.count} файл(ов), только чтение — F5 скопирует наружу"
+        skipped = afs.skipped_text()
+        if skipped:
+            msg += f"; не показаны: {skipped}"
+        self.statusBar().showMessage(msg, 10000)
+
+    def resolve_archive(self, location):
+        """arc:<адрес архива>#/<путь> из закладки, Ctrl+L или F5: открыть архив и вернуть (fs, путь)."""
+        try:
+            outer_loc, inner = arcfs.split_uri(location)
+        except ValueError as e:
+            QMessageBox.warning(self, "TCLinux", str(e))
+            return None
+        got = self.resolve(outer_loc)
+        if not got:
+            return None
+        ofs, opath = got
+        fmt = self.plugins.archive_format(posixpath.basename(opath))
+        if fmt is None:
+            QMessageBox.warning(self, "TCLinux", f"Нет включённого плагина для архивов такого типа:\n{opath}")
+            return None
+        afs = self.mount_archive(ofs, opath, fmt)
+        return (afs, posixpath.normpath(inner)) if afs else None
+
+    def gc_archives(self):
+        """Закрыть архивы, которые больше не открыты ни в одной вкладке (с вложенными — по цепочке)."""
+        used = set()
+        for p in self.all_panels():
+            if isinstance(p.fs, ArchiveFS):
+                used.update(id(x) for x in p.fs.chain())
+        for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS)]:
+            if id(afs) in used:
+                continue
+            REGISTRY.remove(afs)
+            afs.close()
+            for k in [k for k, w in self.watches.items() if w["fs"] is afs]:
+                del self.watches[k]
+            if afs.local_copy:
+                try:
+                    os.unlink(afs.local_copy)
+                except OSError:
+                    pass
+
     def open_remote(self, fs, remote, editor: bool):
         """F4 (editor=True) или двойной клик: скачать, открыть, а сохранения — заливать обратно."""
         local = self.fetch_remote(fs, remote, watch=True)
@@ -1670,6 +1823,8 @@ class MainWindow(QMainWindow):
         try:
             return REGISTRY.parse(location, cwd_fs, cwd)
         except LocationError as e:
+            if location.strip().startswith("arc:"):
+                return None if quiet_fail else self.resolve_archive(location.strip())
             if location.startswith("db://"):
                 name = location[len("db://"):].split("/", 1)[0]
                 conf = next((c for c in self.db_conns if c.name == name), None)
@@ -1766,9 +1921,10 @@ class MainWindow(QMainWindow):
             if dbfs is not None and c.ssh == fs.alias:
                 self.db_disconnect(dbfs)
         home = os.path.expanduser("~")
-        for p in self.all_panels():        # все вкладки на этом сервере — домой
-            if p.fs is fs:
+        for p in self.all_panels():        # все вкладки на этом сервере (и в архивах с него) — домой
+            if p.fs is fs or (isinstance(p.fs, ArchiveFS) and p.fs.root_fs() is fs):
                 p.load(home, fs=LOCAL)
+        self.gc_archives()
         self.check_watches(force=True)       # успеть залить последние правки
         gone = [k for k, w in self.watches.items() if w["fs"] is fs]
         for k in gone:
@@ -2055,10 +2211,13 @@ class MainWindow(QMainWindow):
             return
         DbTableWindow(self, a.fs, db, table, font_size=self.settings["viewer_font_size"]).show()
 
-    def files_only(self, what="Это действие"):
-        """Файловые операции на панели базы — запрещены: там только чтение."""
+    def files_only(self, what="Это действие", write=True):
+        """Файловые операции на панели базы — запрещены; в архиве — всё, что пишет (write=True)."""
         if scheme(self.active.fs) == "db":
             self.statusBar().showMessage(f"{what} недоступно в панели базы данных — там только чтение", 5000)
+            return False
+        if write and getattr(self.active.fs, "readonly", False):
+            self.statusBar().showMessage(f"{what}: архив открыт только для чтения — скопируй нужное наружу (F5)", 6000)
             return False
         return True
 
@@ -2139,7 +2298,7 @@ class MainWindow(QMainWindow):
         if scheme(self.active.fs) == "db" and not move:
             self.op_db_export()                # F5 из панели базы — выгрузка таблиц в CSV
             return
-        if not self.files_only("Копирование и перемещение"):
+        if not self.files_only("Перемещение" if move else "Копирование", write=move):
             return
         src = self.active.selected_paths()
         if not src:
@@ -2159,6 +2318,9 @@ class MainWindow(QMainWindow):
             return
         if scheme(dst_fs) == "db":
             QMessageBox.warning(self, "TCLinux", "Копировать файлы в базу данных нельзя.")
+            return
+        if getattr(dst_fs, "readonly", False):
+            QMessageBox.warning(self, "TCLinux", "Архив открыт только для чтения — класть в него файлы нельзя.")
             return
         errors = self.bg("Перемещение" if move else "Копирование",
                          lambda ui: fileops.Transfer(ui, move, a.fs, dst_fs).run(pairs))

@@ -8,19 +8,24 @@ Commands get a Context: what is open in the active panel plus safe helpers (read
 disk or SFTP, run a command in a terminal, ask the user, remember settings).
 
 Deliberately absent: writing to databases, passwords and secrets, direct access to the main window.
+
+API history: 1 — commands, Context. 2 — archives as folders (api.archive), «open file» hooks
+(api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). Plugins written for 1 still load.
 """
 import posixpath
 import shlex
 import traceback
 
-API_VERSION = 1
+from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
+
+API_VERSION = 2
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
     "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
     "Ctrl+B", "Ctrl+C", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
     "Ctrl+T", "Ctrl+U", "Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Up", "Ctrl+Shift+Up",
-    "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Tab", "Backspace", "Insert", "Delete",
+    "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Backspace", "Insert", "Delete",
     "Shift+Delete", "Space", "Esc",
 }
 READ_LIMIT = 4 << 20                      # read_text: not more than 4 MB
@@ -28,6 +33,53 @@ READ_LIMIT = 4 << 20                      # read_text: not more than 4 MB
 
 class PluginError(Exception):
     """Raise it from a command to show a short message to the user (without a traceback)."""
+
+
+def _suffixes(items, what):
+    out = []
+    for x in items:
+        x = str(x).strip().lower()
+        if not x:
+            continue
+        out.append(x if x.startswith(".") else "." + x)
+    if not out:
+        raise ValueError(f"{what}: give at least one suffix, e.g. ['.zip']")
+    return tuple(sorted(set(out), key=len, reverse=True))      # длинные первыми: .tar.gz раньше .gz
+
+
+def match_suffix(name: str, suffixes) -> str | None:
+    """Какой суффикс подошёл к имени файла (без учёта регистра), или None."""
+    low = name.lower()
+    for suf in suffixes:
+        if low.endswith(suf) and len(low) > len(suf):
+            return suf
+    return None
+
+
+class ArchiveEntry:
+    """One item of an archive, as a plugin's reader yields it (see PluginAPI.archive).
+
+    name  — path inside the archive as stored ("dir/file.txt"); the program cleans it itself
+    kind  — "file", "dir" or "other" (links, devices… — the program hides them)
+    size  — size of the content in bytes (must be exact: reading stops at it)
+    mtime — modification time, Unix seconds (0 — unknown)
+    mode  — Unix permission bits if known (only the x bits are kept)
+    key   — anything the reader needs to find the item again in open() (offset, ZipInfo…)
+    """
+    __slots__ = ("name", "kind", "size", "mtime", "mode", "key")
+
+    def __init__(self, name, kind="file", size=0, mtime=0, mode=0, key=None):
+        self.name, self.kind, self.size, self.mtime, self.mode, self.key = name, kind, size, mtime, mode, key
+
+
+class ArchiveFormat:
+    def __init__(self, plugin_id, suffixes, open, title):
+        self.plugin_id, self.suffixes, self.open, self.title = plugin_id, suffixes, open, title
+
+
+class OpenHook:
+    def __init__(self, plugin_id, suffixes, fn):
+        self.plugin_id, self.suffixes, self.fn = plugin_id, suffixes, fn
 
 
 class Command:
@@ -43,6 +95,8 @@ class PluginAPI:
     def __init__(self, plugin_id: str, store: dict):
         self.plugin_id = plugin_id
         self.commands: list[Command] = []
+        self.archives: list[ArchiveFormat] = []
+        self.open_hooks: list[OpenHook] = []
         self._store = store
 
     def command(self, id: str, title: str, run, key: str | None = None, where: str = "files"):
@@ -60,21 +114,81 @@ class PluginAPI:
             raise ValueError("where must be 'files' or 'any'")
         self.commands.append(Command(self.plugin_id, id, title, run, key, where))
 
+    def archive(self, suffixes, open, title: str = ""):
+        """[API 2] Show files with these suffixes as folders: Enter goes inside, F5 copies out.
+
+        suffixes — [".zip"], [".tar.gz", ".tgz"] … (case-insensitive; the longest match wins)
+        open     — function open(path: str) -> reader. path is ALWAYS a local file (the program
+                   downloads it first if the panel is SFTP or another archive). Runs in a worker
+                   thread: do not touch Qt. The reader must have:
+                     reader.entries()      -> iterable of ArchiveEntry (called once, worker thread)
+                     reader.open(entry)    -> binary file object with .read(n) and .close();
+                                              may be called from several threads at once —
+                                              open a FRESH file handle on every call
+                     reader.close()        -> release everything
+        title    — format name for messages ("ZIP", "tar.gz")
+        Everything about safety (names, links, permissions, sizes, read-only) is done by the
+        program — the reader just reports what is in the archive.
+        """
+        if not callable(open):
+            raise TypeError("open must be callable")
+        self.archives.append(ArchiveFormat(self.plugin_id, _suffixes(suffixes, "archive"), open,
+                                           title or self.plugin_id))
+
+    def on_open(self, run, suffixes):
+        """[API 2] Take over «open file» (Enter / double click) for these suffixes.
+
+        run(ctx, path) -> bool: True — handled, the program does nothing more; False — not ours,
+        continue as usual (archive folder, then the system's default application).
+        path is in the panel's file system (ctx.kind tells local / sftp / archive): use ctx file
+        helpers, or check ctx.kind == "local" before using os / open().
+        """
+        if not callable(run):
+            raise TypeError("run must be callable")
+        self.open_hooks.append(OpenHook(self.plugin_id, _suffixes(suffixes, "on_open"), run))
+
     # settings of the plugin (JSON-serializable values), kept in the TCLinux config
     def get(self, name, default=None):
         return self._store.get(name, default)
 
 
+class Progress:
+    """[API 2] What fn gets in ctx.run_bg(title, fn, progress=True)."""
+
+    def __init__(self, ui):
+        self._ui = ui
+
+    def begin(self, title: str, total: int):
+        """Start (again): total — number of steps (bytes, files…)."""
+        self._ui.begin(title, total)
+
+    def progress(self, label: str, done: int, total: int):
+        """Report progress; raises Cancelled if the user pressed «Отмена»."""
+        self._ui.progress(label, done, total)
+
+    @property
+    def cancelled(self) -> bool:
+        """True after «Отмена» — check it in long loops and raise Cancelled."""
+        return self._ui.cancel.is_set()
+
+
+COLORS = ("text", "bg", "hint", "error", "ok", "accent")
+
+
 class Context:
     """What a command sees. Paths are POSIX strings in the panel's file system."""
 
-    def __init__(self, host, store: dict, save):
+    def __init__(self, host, store: dict, save, panel=None):
         self._h = host                    # adapter over the main window (plugins.py)
         self._store, self._save = store, save
-        p = host.active_panel()
-        self.path: str = p.path                       # directory of the active panel
-        self.is_local: bool = p.fs.local              # False — SFTP server (or database panel)
-        self.host: str | None = getattr(p.fs, "alias", None)   # SFTP host alias, None for local
+        p = panel if panel is not None else host.active_panel()
+        self.path: str = p.path                       # directory of the panel
+        self.is_local: bool = p.fs.local              # True — local disk
+        scheme = getattr(p.fs, "scheme", "")
+        # [API 2] "local", "sftp", "archive" (read-only folder inside an archive) or "db"
+        self.kind: str = "local" if p.fs.local else {"sftp": "sftp", "arc": "archive", "db": "db"}.get(scheme, scheme)
+        self.readonly: bool = bool(getattr(p.fs, "readonly", False))   # [API 2] nothing can be written here
+        self.host: str | None = getattr(p.fs, "alias", None) if self.kind == "sftp" else None
         self.uri: str = p.fs.uri(p.path)              # "/home/me/x" or "sftp://srv/var/www"
         self.current: str | None = p.current_path()   # item under cursor (may be "..")
         self.selected: list[str] = p.selected_paths()  # marked items, or the one under cursor
@@ -109,13 +223,18 @@ class Context:
     def run_in_terminal(self, command: str, cwd: str | None = None, hold: bool = True):
         """Run a shell command in a terminal window, in cwd (default — the panel's directory).
         On an SFTP panel it runs on that server over ssh. hold=True keeps the window open
-        until Enter, so the output can be read. Quote arguments with shlex.quote / shlex.join!"""
+        until Enter, so the output can be read. Quote arguments with shlex.quote / shlex.join!
+        Inside an archive there is nowhere to run — PluginError."""
+        if self.kind not in ("local", "sftp"):
+            raise PluginError("Здесь нельзя запустить команду: каталог внутри архива или базы")
         self._h.run_in_terminal(self._fs, cwd or self.path, command, hold)
 
-    def run_bg(self, title: str, fn):
-        """Run fn() in a background thread with a progress window; returns its result
-        or raises its exception. Use for slow work so the UI does not freeze."""
-        return self._h.run_bg(title, fn)
+    def run_bg(self, title: str, fn, progress: bool = False):
+        """Run fn in a background thread with a progress window; returns its result
+        or raises its exception. Use for slow work so the UI does not freeze.
+        progress=False: fn() without arguments. [API 2] progress=True: fn(p) gets a Progress —
+        p.begin(title, total), p.progress(label, done, total), p.cancelled; «Отмена» → Cancelled."""
+        return self._h.run_bg(title, fn, progress)
 
     def reload(self):
         """Re-read the active panel (after your command changed files)."""
@@ -133,6 +252,13 @@ class Context:
 
     def status(self, text: str, ms: int = 5000):
         self._h.status(text, ms)
+
+    def color(self, name: str) -> str:
+        """[API 2] '#rrggbb' of the current theme (light/dark) for your own widgets:
+        "text", "bg", "hint", "error", "ok", "accent"."""
+        if name not in COLORS:
+            raise ValueError(f"color: one of {', '.join(COLORS)}")
+        return self._h.color(name)
 
     # ---------- plugin settings (persist between runs) ----------
     def get(self, name, default=None):

@@ -63,6 +63,9 @@ class MakeDialog(QDialog):
 
 
 def run(ctx):
+    if ctx.kind not in ("local", "sftp"):
+        ctx.status("Make запускается в обычном каталоге — не внутри архива")
+        return
     makefile = find_makefile(ctx)
     if not makefile:
         ctx.status(f"В {ctx.uri} нет Makefile")

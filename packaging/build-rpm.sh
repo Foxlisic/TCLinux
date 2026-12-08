@@ -11,7 +11,7 @@
 # Установка: sudo dnf install ./dist/tclinux-*.noarch.rpm   (зависимости dnf подтянет сам)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$ROOT/version.py")"
 [[ -n "$VERSION" ]] || { echo "Не нашёл __version__ в version.py"; exit 1; }
 OUT="$ROOT/dist"
@@ -33,7 +33,7 @@ mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS}
 
 # архив исходников: только то, что нужно программе и тестам, без кэшей и dist/
 tar -C "$ROOT" --transform "s,^\.,tclinux-$VERSION," \
-    --exclude='./dist' --exclude='./packaging' --exclude='__pycache__' --exclude='*.pyc' --exclude='./.git' \
+    --exclude='./dist' --exclude='./packaging' --exclude='__pycache__' --exclude='*.pyc' --exclude='./.git' --exclude='./INTERNALS.md' --exclude='./JOURNAL.md' --exclude='./MEMORY.md' \
     -czf "$TOP/SOURCES/tclinux-$VERSION.tar.gz" .
 cp "$ROOT/packaging/tclinux.spec" "$TOP/SPECS/"
 

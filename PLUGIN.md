@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **1**).
+This document is the complete contract for TCLinux plugins (API version **2**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -38,7 +38,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
   "id": "copy-path",
   "name": "Copy path",
   "version": "1.0.0",
-  "api": 1,
+  "api": 2,
   "description": "Ctrl+Alt+C — copy full paths of selected files",
   "author": "Your Name"
 }
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer; `1` for this document. A plugin with a higher number is refused |
+| `api` | **yes** | integer: the API version the plugin needs. Use `2` (this document). `1` still loads, but then do not use anything marked **[API 2]**. A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -93,7 +93,7 @@ Rules:
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
   plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Shift+F4/F6/F8`, `Alt+F4`,
-  `Ctrl+B C D F H L R T U W`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Tab`,
+  `Ctrl+B C D F H L R T U W`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
 - Free and recommended: `F2`, `F9`–`F12` (`F9` is taken by the built-in *Make*),
@@ -101,6 +101,68 @@ Hotkeys:
 
 ### `api.get(name, default=None)`
 Read a stored plugin setting during registration (rarely needed).
+
+### `api.archive(suffixes, open, title="")` — **[API 2]** archives as folders
+
+Files with these suffixes open **as folders**: Enter goes inside, `[..]` at the archive root goes
+back (cursor on the archive), F3 views a file, F5 copies files out, archives inside archives work.
+**Read-only** — the program refuses F4/F6/F7/F8/Shift+F4 inside and refuses copying into it.
+Shift+Enter on the archive file still opens it with the system application.
+
+| Argument | Meaning |
+|---|---|
+| `suffixes` | `[".zip"]`, `[".tar.gz", ".tgz"]` … case-insensitive; across all plugins the **longest** matching suffix wins (`.tar.gz` beats `.gz`) |
+| `open` | `open(path) -> reader`. `path` is **always a local file** (from SFTP or from another archive the program downloads a temporary copy first). Runs in a **worker thread** — no Qt, no dialogs. Raise `ValueError("это не zip-архив")` for a file you cannot read |
+| `title` | format name for the status bar ("ZIP", "tar") |
+
+The **reader** object has exactly three methods:
+
+```python
+class Reader:
+    def entries(self):            # called ONCE, in a worker thread; a generator is best
+        yield ArchiveEntry("dir/file.txt", "file", size=123, mtime=1700000000, mode=0o644, key=...)
+        yield ArchiveEntry("dir", "dir")
+        yield ArchiveEntry("a-symlink", "other")   # links, devices — report as "other"
+        yield None                                 # "still working" (see below)
+
+    def open(self, entry):        # -> binary file object with read(n) and close()
+        ...                       # MAY BE CALLED FROM SEVERAL THREADS AT ONCE:
+                                  # open a FRESH file handle every time, never share one
+
+    def close(self):              # release resources (may do nothing)
+        ...
+```
+
+`plugin_api.ArchiveEntry(name, kind="file", size=0, mtime=0, mode=0, key=None)`:
+
+| Field | Meaning |
+|---|---|
+| `name` | path inside the archive **as stored** — do not clean it, the program does |
+| `kind` | `"file"`, `"dir"` or `"other"` |
+| `size` | exact size of the content in bytes; reading stops at it, a shorter stream is an error |
+| `mtime` | Unix seconds, `0` if unknown |
+| `mode` | Unix mode if known (only the executable bits are used) |
+| `key` | anything `open()` needs to find the item again (offset, ZipInfo…) |
+
+`yield None` from `entries()` every ~1 MB of slow work (e.g. while decompressing to learn a
+size): the program checks «Отмена» at that moment.
+
+**The program, not the plugin, is responsible for safety** — do not duplicate it, do not try to
+"help": names are cleaned (`..`, absolute paths, backslashes, control characters → hidden or
+fixed), `"other"` items are hidden, setuid/sticky and group/other write bits are dropped, reading
+never returns more than `size` bytes, there is a limit of 200 000 items, nothing can be written.
+The status bar tells the user what was hidden.
+
+Reference: `plugins/archives/` (tar family, zip, single .gz/.bz2/.xz) — `readers.py` has no Qt.
+
+### `api.on_open(run, suffixes)` — **[API 2]** take over «open file»
+
+`run(ctx, path) -> bool` is called on Enter / double click on a file with one of `suffixes`,
+**before** archives and the system application. `True` — handled, nothing else happens;
+`False` — not ours, continue as usual. `path` is in the panel's file system: check
+`ctx.kind == "local"` before using `os` / `open()`, otherwise use the `ctx` file helpers.
+Raising `PluginError` shows the message and stops (the file is not opened).
+Use it sparingly: every user expects Enter to "open" a file.
 
 ## 6. `ctx` — what a command gets (`plugin_api.Context`)
 
@@ -110,7 +172,9 @@ Read a stored plugin setting during registration (rarely needed).
 |---|---|---|
 | `ctx.path` | `str` | directory of the active panel (POSIX path in its file system) |
 | `ctx.uri` | `str` | the same for display: `/home/me/x` or `sftp://server/var/www` |
-| `ctx.is_local` | `bool` | `True` — local disk; `False` — SFTP server |
+| `ctx.is_local` | `bool` | `True` — local disk |
+| `ctx.kind` | `str` | **[API 2]** `"local"`, `"sftp"`, `"archive"` (inside an archive) or `"db"` |
+| `ctx.readonly` | `bool` | **[API 2]** `True` inside an archive: nothing can be written there |
 | `ctx.host` | `str \| None` | SFTP host alias for a server panel, else `None` |
 | `ctx.current` | `str \| None` | full path of the item under the cursor (may be the parent dir for `[..]`) |
 | `ctx.selected` | `list[str]` | marked items; if nothing is marked — the item under cursor; may be empty |
@@ -120,7 +184,7 @@ Read a stored plugin setting during registration (rarely needed).
 All paths are in the **panel's** file system. On an SFTP panel they are paths on the server:
 never pass them to `open()` / `os.*` — use the `ctx` file helpers below.
 
-### Files — work the same on local disk and SFTP
+### Files — work the same on local disk, SFTP and inside archives
 
 | Call | Returns |
 |---|---|
@@ -137,8 +201,8 @@ use normal Python (`if ctx.is_local: …`), then call `ctx.reload()`.
 
 | Call | Meaning |
 |---|---|
-| `ctx.run_in_terminal(command, cwd=None, hold=True)` | open a terminal window and run the **shell** command in `cwd` (default `ctx.path`). On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the window open until Enter and shows the exit code |
-| `ctx.run_bg(title, fn)` | run `fn()` in a background thread with a progress window; returns its result or raises its exception |
+| `ctx.run_in_terminal(command, cwd=None, hold=True)` | open a terminal window and run the **shell** command in `cwd` (default `ctx.path`). On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the window open until Enter and shows the exit code. Inside an archive → `PluginError` (check `ctx.kind` first) |
+| `ctx.run_bg(title, fn, progress=False)` | run `fn()` in a background thread with a progress window; returns its result or raises its exception. **[API 2]** `progress=True`: `fn(p)` gets a `Progress`: `p.begin(title, total)`, `p.progress(label, done, total)` (raises `Cancelled` after «Отмена»), `p.cancelled` (bool). Catch `plugin_api.Cancelled` around `run_bg` to treat «Отмена» calmly |
 | `ctx.reload()` | re-read the active panel |
 
 **Quoting is mandatory.** `command` is a shell string: build it with
@@ -163,6 +227,7 @@ inside `ctx.run_bg`, and only when `ctx.is_local` is `True`.
 | `ctx.warn(text)` | warning box |
 | `ctx.ask(text) -> bool` | Yes/No question |
 | `ctx.status(text, ms=5000)` | message in the status bar (preferred for "nothing to do") |
+| `ctx.color(name)` | **[API 2]** `"#rrggbb"` of the current light/dark theme: `"text"`, `"bg"`, `"hint"`, `"error"`, `"ok"`, `"accent"` — never hard-code colors in your dialogs |
 | `raise PluginError(text)` | stop the command and show `text` as a warning (no traceback) |
 
 Any other exception is caught by TCLinux and shown as "Ошибка плагина" with the exception
@@ -200,7 +265,7 @@ TCLinux treats user data as valuable. A plugin runs with the user's full rights,
    ran the command.
 6. Bound everything: file sizes (`read_text` limit), subprocess `timeout`, number of items.
 
-## 9. Complete example: built-in *Make* plugin
+## 9. Complete examples: built-in *Make* and *Archives*
 
 `plugins/make/plugin.json`:
 
@@ -208,8 +273,8 @@ TCLinux treats user data as valuable. A plugin runs with the user's full rights,
 {
   "id": "make",
   "name": "Make",
-  "version": "1.0.0",
-  "api": 1,
+  "version": "1.1.0",
+  "api": 2,
   "description": "F9 — запустить make в каталоге панели: выбор цели и аргументов",
   "author": "TCLinux"
 }
@@ -218,12 +283,30 @@ TCLinux treats user data as valuable. A plugin runs with the user's full rights,
 What it does (read the source in `plugins/make/` — it is the reference implementation):
 
 - `register`: `api.command("run", "&Make…", run, key="F9")`.
-- `run(ctx)`: finds `GNUmakefile` / `makefile` / `Makefile` via `ctx.listdir()`; reads it with
+- `run(ctx)`: outside `local`/`sftp` (e.g. inside an archive) just says so in the status bar;
+  finds `GNUmakefile` / `makefile` / `Makefile` via `ctx.listdir()`; reads it with
   `ctx.read_text()`; parses targets **statically** (`makefile_parser.py`, no `make -p`);
   one target → runs at once; several → a dialog (target combo box, arguments field, "Запустить");
   arguments are split with `shlex.split` and re-quoted with `shell_join`;
   remembers the last target/arguments per directory with `ctx.get/ctx.set`;
   runs with `ctx.run_in_terminal(command)` — locally or on the SFTP server.
+
+**Archives** (`plugins/archives/`) — the reference for `api.archive`:
+
+```python
+from .readers import SingleReader, TarReader, ZipReader
+
+def register(api):
+    api.archive([".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz"], TarReader, "tar")
+    api.archive([".zip"], ZipReader, "ZIP")
+    for suffix, title in ((".gz", "gzip"), (".bz2", "bzip2"), (".xz", "xz")):
+        api.archive([suffix], lambda path, s=suffix: SingleReader(path, s), title)
+```
+
+- `TarReader.open(entry)` opens the file again (through gzip/bz2/lzma if compressed) and seeks to
+  the member's data offset — a fresh handle per call, so two threads never share a stream.
+- `ZipReader.open(entry)` opens a new `ZipFile` per call and closes it together with the stream.
+- `SingleReader.entries()` decompresses once to learn the size and `yield None`s between blocks.
 
 ## 10. Small example: copy selected paths
 
@@ -260,11 +343,12 @@ run the command. Errors at load time are shown in the plugin manager next to the
 
 ## 12. Checklist before finishing a plugin
 
-- [ ] Folder name = `id`, `plugin.json` is valid JSON with `"api": 1`
+- [ ] Folder name = `id`, `plugin.json` is valid JSON with `"api": 2`
 - [ ] `__init__.py` defines `register(api)` that only calls `api.command(...)`
 - [ ] Only `plugin_api`, PySide6 and the standard library are imported
 - [ ] Hotkey is not in the reserved list and is not `Alt+letter`
-- [ ] Works on an SFTP panel or politely says it can't (`if not ctx.is_local: ctx.status(...)`)
+- [ ] Works on an SFTP panel and inside an archive, or politely says it can't (`if ctx.kind != "local": ctx.status(...)`)
+- [ ] Archive readers: no Qt, fresh file handle in every `open()`, exact `size`, `yield None` during long work
 - [ ] All shell commands are built with `shell_join` / `shlex.quote`
 - [ ] Destructive actions ask first; expected problems raise `PluginError`
 - [ ] User-visible texts are in Russian
