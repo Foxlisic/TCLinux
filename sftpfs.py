@@ -45,6 +45,7 @@ def _net(fn):
 
 class SftpFS(FS):
     local = False
+    scheme = "sftp"
 
     def __init__(self, alias: str, client, sftp, home: str = "/"):
         self.alias, self.client, self.sftp, self.home = alias, client, sftp, home

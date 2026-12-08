@@ -18,6 +18,7 @@ def config_path() -> str:
 DEFAULTS = {
     "editor": "",                    # пусто — автоопределение
     "editor_terminal": False,        # для vim/nano/micro — запускать в терминале
+    "terminal": "",                  # Ctrl+C; пусто — автоопределение
     "panel_font": "DejaVu Sans Mono",
     "panel_font_size": 10,
     "viewer_font": "",               # пусто — системный моноширинный
@@ -36,9 +37,11 @@ DEFAULTS = {
 GUI_EDITORS = ["code", "subl", "gnome-text-editor", "gedit", "kate", "kwrite",
                "mousepad", "xed", "pluma", "featherpad", "geany"]
 
-# [команда, аргументы перед командой редактора]
+# [команда, аргументы перед командой, которую терминал должен выполнить]
 TERMINALS = [["x-terminal-emulator", "-e"], ["gnome-terminal", "--"], ["konsole", "-e"],
-             ["xfce4-terminal", "-x"], ["kitty"], ["alacritty", "-e"], ["xterm", "-e"]]
+             ["xfce4-terminal", "-x"], ["kitty"], ["alacritty", "-e"], ["wezterm", "start", "--"],
+             ["tilix", "-e"], ["terminator", "-x"], ["foot"], ["xterm", "-e"]]
+EXEC_ARGS = {t[0]: t[1:] for t in TERMINALS}
 
 
 class Settings(dict):
@@ -128,3 +131,30 @@ def clean_bookmarks(items) -> list[dict]:
         if not b["name"].strip():
             b["name"] = os.path.basename(b["path"].rstrip("/")) or "/"
     return res
+
+
+def terminal_command(settings: dict, run: list[str] | None = None) -> list[str]:
+    """Терминал для Ctrl+C. run — что выполнить внутри (для сервера — ssh), иначе просто оболочка.
+    Свой терминал из настроек: «как выполнить команду» берём по имени программы из EXEC_ARGS."""
+    custom = settings.get("terminal", "").strip()
+    if custom:
+        base = shlex.split(custom)
+        exec_args = EXEC_ARGS.get(os.path.basename(base[0]), ["-e"])
+    else:
+        t = find_terminal()
+        if not t:
+            raise ValueError("не найден эмулятор терминала — укажи его в Настройках")
+        base, exec_args = t[:1], t[1:]
+    return base + exec_args + run if run else base
+
+
+def ssh_shell_command(alias: str, path: str) -> list[str]:
+    """ssh на тот же хост, что у панели, сразу в её каталог. alias — как в ~/.ssh/config или user@host:port;
+    ssh сам дочитает HostName/User/Port/ProxyJump из конфига."""
+    host, port = alias, None
+    if host.count(":") == 1:                 # user@host:2222 — порт отдельным ключом
+        host, p = host.split(":")
+        port = p
+    cmd = ["ssh", "-t"] + (["-p", port] if port else []) + [host]
+    # внутри — оболочка сервера: перейти в каталог и остаться в интерактивной оболочке
+    return cmd + [f"cd {shlex.quote(path)} 2>/dev/null; exec \"$SHELL\" -l"]

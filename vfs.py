@@ -38,6 +38,7 @@ class Entry:
 class FS:
     """Общий интерфейс. Наследники обязаны реализовать методы с NotImplementedError."""
     local = False
+    scheme = ""
 
     def uri(self, path: str) -> str:
         raise NotImplementedError
@@ -101,6 +102,7 @@ class FS:
 
 class LocalFS(FS):
     local = True
+    scheme = "file"
 
     def uri(self, path):
         return path

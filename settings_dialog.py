@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout)
 
-from settings import auto_editor
+from settings import auto_editor, find_terminal
 
 
 def font_row(family: str, size: int, mono_only: bool):
@@ -48,6 +48,14 @@ class SettingsDialog(QDialog):
         l1.addWidget(self.term)
         l1.addWidget(hint)
 
+        # --- терминал ---
+        self.terminal = QLineEdit(settings.get("terminal", ""))
+        t = find_terminal()
+        self.terminal.setPlaceholderText(f"авто: {t[0]}" if t else "авто: не найден — впиши, например, konsole")
+        g0 = QGroupBox("Терминал (Ctrl+C в списке файлов)")
+        l0 = QVBoxLayout(g0)
+        l0.addWidget(self.terminal)
+
         # --- шрифты ---
         prow, self.pfont, self.psize = font_row(settings["panel_font"], settings["panel_font_size"], False)
         vrow, self.vfont, self.vsize = font_row(settings["viewer_font"], settings["viewer_font_size"], True)
@@ -73,6 +81,7 @@ class SettingsDialog(QDialog):
 
         lay = QVBoxLayout(self)
         lay.addWidget(g1)
+        lay.addWidget(g0)
         lay.addWidget(g2)
         lay.addStretch(1)
         lay.addWidget(buttons)
@@ -86,6 +95,7 @@ class SettingsDialog(QDialog):
         return {
             "editor": self.editor.text().strip(),
             "editor_terminal": self.term.isChecked(),
+            "terminal": self.terminal.text().strip(),
             "panel_font": self.pfont.currentFont().family(),
             "panel_font_size": self.psize.value(),
             "viewer_font": self.vfont.currentFont().family(),

@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 import fileops
@@ -24,8 +25,15 @@ import bg
 import posixpath
 from vfs import FS, LOCAL, REGISTRY, LocationError
 from bookmarks_dialog import BookmarksDialog
+import dbconf
+import dbdrv
+import dataclasses
+from dbfs import DbFS
+from db_dialog import DbConnectionsDialog
+from tunnel import Tunnel
 from icons import Icons
-from settings import Settings, clean_bookmarks, clean_tabs, editor_command
+from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh_shell_command,
+                      terminal_command)
 from settings_dialog import SettingsDialog
 from viewer import ViewerWindow
 
@@ -52,11 +60,48 @@ INACTIVE_HDR = "#808080"
 REMOTE_ACTIVE_HDR = "#1E6B3A"     # заголовок панели на сервере — зелёный, а не синий
 REMOTE_INACTIVE_HDR = "#7A9A84"
 REMOTE_TAB_BG = QColor(150, 220, 160, 90)   # бледно-зелёная подложка вкладки с SSH
+DB_ACTIVE_HDR = "#5B3A86"         # панель базы данных — фиолетовая
+DB_INACTIVE_HDR = "#9A8AAE"
+DB_TAB_BG = QColor(190, 160, 230, 90)
+WRITABLE_FG = QColor("#0B6623")   # таблица, в которую разрешена запись (на этот сеанс) — тёмно-зелёная
+SYSTEM_FG = QColor("#8A8A8A")     # служебные базы (mysql, sys…)
+
+
+def scheme(fs):
+    return getattr(fs, "scheme", "")
+
+
+_DB_ICONS = {}
+
+
+def db_icons():
+    """Иконки базы/таблицы/представления из темы (или стандартные). Без привязки к окну:
+    панель базы читает список ещё в конструкторе, когда главного окна у неё нет."""
+    if not _DB_ICONS:
+        st = QApplication.style()
+        pick = lambda names, fb: next((QIcon.fromTheme(n) for n in names if QIcon.hasThemeIcon(n)),
+                                      st.standardIcon(fb))
+        _DB_ICONS.update(
+            db=pick(("server-database", "network-server-database", "folder-database", "drive-harddisk"),
+                    QStyle.SP_DriveHDIcon),
+            table=pick(("x-office-spreadsheet", "table", "view-form-table"), QStyle.SP_FileIcon),
+            view=pick(("view-filter", "view-list-details", "document-preview"), QStyle.SP_FileDialogContentsView))
+    return _DB_ICONS
+
+
+def fmt_bytes(n):
+    if n is None:
+        return ""
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if n < 1024 or unit == "ТБ":
+            return f"{n:.0f} {unit}" if unit == "Б" else f"{n:.1f} {unit}".replace(".", ",")
+        n /= 1024
 
 COL_NAME, COL_EXT, COL_SIZE, COL_DATE, COL_ATTR = range(5)
 ROLE_PATH = Qt.UserRole
 ROLE_ISDIR = Qt.UserRole + 1
 ROLE_SORT = Qt.UserRole + 2
+ROLE_WRITABLE = Qt.UserRole + 3
 
 
 def human_size(n: int) -> str:
@@ -106,6 +151,61 @@ class CursorDelegate(QStyledItemDelegate):
                                  MARKED_ON_CURSOR if self.panel.is_active else FG_MARKED)
 
 
+class PathEdit(QLineEdit):
+    """Заголовок панели с путём. Выглядит как надпись; клик (или Ctrl+L) — становится полем:
+    путь выделен, его можно скопировать (Ctrl+C) или поправить и нажать Enter. Esc — отмена."""
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.editing = False
+        self.setReadOnly(True)
+        self.setFrame(False)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.returnPressed.connect(self._commit)
+
+    def start_edit(self):
+        self.editing = True
+        self.setReadOnly(False)
+        self.panel._update_header()
+        self.setFocus()
+        self.selectAll()
+
+    def stop_edit(self, back_to_list=True):
+        if not self.editing:
+            return
+        self.editing = False
+        self.setReadOnly(True)
+        self.setText(self.panel.uri())
+        self.setCursorPosition(0)
+        self.panel._update_header()
+        if back_to_list:
+            self.panel.tree.setFocus()
+
+    def _commit(self):
+        text = self.text().strip()
+        self.stop_edit()
+        if text and text != self.panel.uri():
+            self.panel.go_location(text)
+
+    def mousePressEvent(self, e):
+        if not self.editing:
+            self.panel.activated.emit(self.panel)
+            self.start_edit()
+            return
+        super().mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.stop_edit()
+            return
+        super().keyPressEvent(e)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.stop_edit(back_to_list=False)     # ушли мышкой куда-то ещё — просто вернуть путь
+
+
 class FilePanel(QFrame):
     activated = Signal(object)       # панель получила фокус
     path_changed = Signal(str)
@@ -121,8 +221,7 @@ class FilePanel(QFrame):
         self.tab_name = ""                 # "" — имя вкладки по каталогу
         self.side = None                   # PanelSide, в которой живёт панель
 
-        self.header = QLabel()
-        self.header.setContentsMargins(4, 2, 4, 2)
+        self.header = PathEdit(self)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(5)
@@ -171,22 +270,19 @@ class FilePanel(QFrame):
         """Открыть каталог. fs — сменить файловую систему (например, с сервера домой)."""
         fs = fs or self.fs
         path = posixpath.normpath(path)
-        try:
-            if fs.local:
-                entries = fs.listdir(path)        # локально — мгновенно, без потока
-            else:                                 # сервер — в фоне; «Отмена» просто перестаёт ждать
-                entries = run_bg(self.window(), f"Чтение {fs.uri(path)}",
-                                 lambda ui: fs.listdir(path), delay=0.3, abandon=True)
-        except fileops.Cancelled:
+        if self._wrong_kind(fs) and self.side is not None:
+            # файловая панель не умеет показывать базу и наоборот — открываем рядом новую вкладку
+            self.side.add_tab(path, "", index=self.side.index_of(self) + 1, fs=fs)
             return
-        except OSError as e:
-            QMessageBox.warning(self, "TCLinux", f"Не могу открыть:\n{fs.uri(path)}\n\n{e.strerror or e}")
+        entries = self._fetch(fs, path)
+        if entries is None:
             return
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
         self.fs, self.path = fs, path
         self.marked = set()
         self.tree.setSortingEnabled(False)
         self.tree.clear()
+        self.tree.setHeaderLabels(self._headers(path))
 
         if path != "/":
             up = FileItem(["[..]", "", "<DIR>", "", ""])
@@ -198,35 +294,9 @@ class FilePanel(QFrame):
             self.tree.addTopLevelItem(up)
 
         for e in entries:
-            if e.name.startswith(".") and not self.show_hidden:
+            if self._is_hidden(e) and not self.show_hidden:
                 continue
-            name, is_dir = e.name, e.is_dir
-            if is_dir:
-                base, ext = name, ""
-                shown = f"[{name}]"
-                size_txt, size_key = "<DIR>", -1
-            else:
-                base, ext = os.path.splitext(name)
-                if not base:              # .bashrc — это имя, а не расширение
-                    base, ext = name, ""
-                ext = ext.lstrip(".")
-                shown = base
-                size_txt, size_key = human_size(e.size), e.size
-            dt = datetime.fromtimestamp(e.mtime)
-            it = FileItem([shown, ext, size_txt, dt.strftime("%d.%m.%Y %H:%M"), attr_string(e.mode)])
-            it.setIcon(COL_NAME, self.icons.folder if is_dir else self.icons.for_file(name, e.mode))
-            it.setData(0, ROLE_PATH, e.path)
-            it.setData(0, ROLE_ISDIR, is_dir)
-            it.setData(COL_NAME, ROLE_SORT, name.lower())
-            it.setData(COL_EXT, ROLE_SORT, ext.lower())
-            it.setData(COL_SIZE, ROLE_SORT, size_key)
-            it.setData(COL_DATE, ROLE_SORT, e.mtime)
-            it.setData(COL_ATTR, ROLE_SORT, attr_string(e.mode))
-            it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
-            if is_dir:
-                f = QFont(self.tree.font())
-                f.setBold(True)
-                it.setFont(COL_NAME, f)
+            it = self._make_item(e)
             if e.path in old_marks:
                 self.marked.add(e.path)
             self._paint(it)
@@ -234,10 +304,68 @@ class FilePanel(QFrame):
 
         self.tree.setSortingEnabled(True)
         self._select_name(select, row)
-        self.header.setText(self.uri())
+        if not self.header.editing:
+            self.header.setText(self.uri())
+            self.header.setCursorPosition(0)
         self._update_header()                 # могли перейти с диска на сервер и обратно
         self.update_status()
         self.path_changed.emit(self.uri())
+
+    # --- части load(), которые панель базы переопределяет ---
+    HEADERS = ["Имя", "Тип", "Размер", "Дата", "Атрибуты"]
+
+    def _headers(self, path):
+        return self.HEADERS
+
+    def _wrong_kind(self, fs):
+        return scheme(fs) == "db"
+
+    def _is_hidden(self, e):
+        return e.name.startswith(".")
+
+    def _fetch(self, fs, path):
+        """Записи каталога или None (ошибку уже показали / пользователь отменил)."""
+        try:
+            if fs.local:
+                return fs.listdir(path)           # локально — мгновенно, без потока
+            # сервер — в фоне; «Отмена» просто перестаёт ждать
+            return run_bg(self.window(), f"Чтение {fs.uri(path)}",
+                          lambda ui: fs.listdir(path), delay=0.3, abandon=True)
+        except fileops.Cancelled:
+            return None
+        except OSError as e:
+            QMessageBox.warning(self, "TCLinux", f"Не могу открыть:\n{fs.uri(path)}\n\n{e.strerror or e}")
+            return None
+
+    def _make_item(self, e):
+        name, is_dir = e.name, e.is_dir
+        if is_dir:
+            base, ext = name, ""
+            shown = f"[{name}]"
+            size_txt, size_key = "<DIR>", -1
+        else:
+            base, ext = os.path.splitext(name)
+            if not base:              # .bashrc — это имя, а не расширение
+                base, ext = name, ""
+            ext = ext.lstrip(".")
+            shown = base
+            size_txt, size_key = human_size(e.size), e.size
+        dt = datetime.fromtimestamp(e.mtime)
+        it = FileItem([shown, ext, size_txt, dt.strftime("%d.%m.%Y %H:%M"), attr_string(e.mode)])
+        it.setIcon(COL_NAME, self.icons.folder if is_dir else self.icons.for_file(name, e.mode))
+        it.setData(0, ROLE_PATH, e.path)
+        it.setData(0, ROLE_ISDIR, is_dir)
+        it.setData(COL_NAME, ROLE_SORT, name.lower())
+        it.setData(COL_EXT, ROLE_SORT, ext.lower())
+        it.setData(COL_SIZE, ROLE_SORT, size_key)
+        it.setData(COL_DATE, ROLE_SORT, e.mtime)
+        it.setData(COL_ATTR, ROLE_SORT, attr_string(e.mode))
+        it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
+        if is_dir:
+            f = QFont(self.tree.font())
+            f.setBold(True)
+            it.setFont(COL_NAME, f)
+        return it
 
     def reload(self):
         """Перечитать каталог, сохранив курсор (по имени, а если файл исчез — по номеру строки)."""
@@ -322,6 +450,20 @@ class FilePanel(QFrame):
         self._apply_font(font)
         self.reload()                      # пересоздать строки: у папок свой жирный шрифт
 
+    def go_location(self, text):
+        """Путь, набранный в заголовке: каталог — перейти; файл — перейти в его каталог и встать на него."""
+        got = self.window().resolve(text, self.fs, self.path)
+        if not got:
+            return
+        fs, path = got
+        if fs.isdir(path):
+            self.load(path, fs=fs)
+        elif fs.lexists(path):
+            self.load(posixpath.dirname(path), select=posixpath.basename(path), fs=fs)
+        else:
+            QMessageBox.warning(self, "TCLinux", f"Не существует:\n{fs.uri(path)}")
+        self.tree.setFocus()
+
     def _paint(self, it):
         p = it.data(0, ROLE_PATH)
         if p in self.marked:
@@ -363,9 +505,16 @@ class FilePanel(QFrame):
     def _update_header(self):
         if self.fs.local:
             color = ACTIVE_HDR if self.is_active else INACTIVE_HDR
+        elif scheme(self.fs) == "db":
+            color = DB_ACTIVE_HDR if self.is_active else DB_INACTIVE_HDR
         else:
             color = REMOTE_ACTIVE_HDR if self.is_active else REMOTE_INACTIVE_HDR
-        self.header.setStyleSheet(f"background:{color}; color:white; font-weight:bold;")
+        if self.header.editing:              # режим правки — обычное поле ввода
+            self.header.setStyleSheet(f"QLineEdit {{ background:white; color:black; font-weight:bold;"
+                                      f" border:2px solid {color}; padding:1px 3px; }}")
+        else:
+            self.header.setStyleSheet(f"QLineEdit {{ background:{color}; color:white; font-weight:bold;"
+                                      f" border:none; padding:3px 5px; }}")
 
     def set_active(self, active: bool):
         self.is_active = active
@@ -398,6 +547,9 @@ class FilePanel(QFrame):
             if k == Qt.Key_Backtab and ctrl:     # Ctrl+Shift+Tab — предыдущая
                 self.side.step(-1)
                 return True
+            if k == Qt.Key_C and ctrl and not ev.modifiers() & Qt.ShiftModifier:
+                self.window().op_terminal()      # только в списке: в полях ввода Ctrl+C — копирование
+                return True
             if k == Qt.Key_Up and ctrl:          # каталог под курсором — в новую вкладку
                 self.window().op_open_in_tab(other_side=bool(ev.modifiers() & Qt.ShiftModifier))
                 return True
@@ -420,6 +572,106 @@ class FilePanel(QFrame):
                 self.window().op_delete(permanent=bool(ev.modifiers() & Qt.ShiftModifier))
                 return True
         return super().eventFilter(obj, ev)
+
+
+class DbPanel(FilePanel):
+    """Панель базы данных. Вкладки, курсор, сортировка, пометки, Ctrl+R — от FilePanel;
+    свои только колонки и откуда берутся записи. Ничего не меняет: только чтение."""
+
+    def _wrong_kind(self, fs):
+        return scheme(fs) != "db"
+
+    def _headers(self, path):
+        if path == "/":
+            return ["База", "Таблиц", "Размер", "Кодировка", "Комментарий"]
+        return ["Таблица", "≈ Строк", "Размер", "Тип", "Комментарий"]
+
+    def _is_hidden(self, e):
+        return e.system                         # mysql, sys… — как .файлы: видны по Ctrl+H
+
+    def _fetch(self, fs, path):
+        try:
+            if not fs.ensure(path):             # сеанс открываем в GUI-потоке: может спросить пароль
+                return None
+            return run_bg(self.window(), f"Чтение {fs.uri(path)}",
+                          lambda ui: fs.listdir(path), delay=0.3, abandon=True)
+        except fileops.Cancelled:
+            return None
+        except Exception as e:                  # ошибки драйверов БД — не OSError
+            QMessageBox.warning(self, "TCLinux", f"Не могу открыть:\n{fs.uri(path)}\n\n{e}")
+            return None
+
+    def _make_item(self, e):
+        icons = db_icons()
+        if e.is_dir:
+            rows_txt = "" if e.rows is None else f"{e.rows:,}".replace(",", " ")
+            shown = f"[{e.name}]"
+        else:
+            rows_txt = "—" if e.rows is None else ("" if e.exact else "≈ ") + f"{e.rows:,}".replace(",", " ")
+            shown = e.name
+        it = FileItem([shown, rows_txt, fmt_bytes(e.size), e.kind, e.comment])
+        it.setIcon(COL_NAME, icons["db"] if e.is_dir else icons["view" if e.kind == "view" else "table"])
+        it.setData(0, ROLE_PATH, e.path)
+        it.setData(0, ROLE_ISDIR, e.is_dir)
+        it.setData(0, ROLE_WRITABLE, e.writable)
+        it.setData(COL_NAME, ROLE_SORT, e.name.lower())
+        it.setData(COL_EXT, ROLE_SORT, -1 if e.rows is None else e.rows)
+        it.setData(COL_SIZE, ROLE_SORT, -1 if e.size is None else e.size)
+        it.setData(COL_DATE, ROLE_SORT, e.kind.lower())
+        it.setData(COL_ATTR, ROLE_SORT, e.comment.lower())
+        it.setData(COL_EXT, Qt.UserRole + 4, e.size)     # для итогов в строке статуса
+        for c in (COL_EXT, COL_SIZE):
+            it.setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
+        if e.comment:
+            it.setToolTip(COL_ATTR, e.comment)
+        if e.writable:
+            it.setToolTip(COL_NAME, "Запись разрешена на этот сеанс")
+        if e.is_dir:
+            f = QFont(self.tree.font())
+            f.setBold(True)
+            it.setFont(COL_NAME, f)
+        it.setData(0, Qt.UserRole + 5, e.system)
+        return it
+
+    def _paint(self, it):
+        if it.data(0, ROLE_PATH) in self.marked:
+            color = FG_MARKED
+        elif it.data(0, ROLE_WRITABLE):
+            color = WRITABLE_FG
+        elif it.data(0, Qt.UserRole + 5):
+            color = SYSTEM_FG
+        else:
+            color = FG_FILE
+        for c in range(5):
+            it.setForeground(c, QBrush(color))
+
+    def enter(self, item=None):
+        item = item or self.tree.currentItem()
+        if not item:
+            return
+        if item.data(0, ROLE_SORT) == "..":
+            self.go_up()
+        elif item.data(0, ROLE_ISDIR):
+            self.load(item.data(0, ROLE_PATH))
+        else:
+            self.window().op_view()
+
+    def update_status(self):
+        n = size = rows = 0
+        approx = False
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it.data(0, ROLE_SORT) == "..":
+                continue
+            n += 1
+            size += it.data(COL_SIZE, ROLE_SORT) if (it.data(COL_SIZE, ROLE_SORT) or -1) > 0 else 0
+            r = it.data(COL_EXT, ROLE_SORT)
+            if not it.data(0, ROLE_ISDIR) and r is not None and r > 0:
+                rows += r
+                approx = approx or it.text(COL_EXT).startswith("≈")
+        what = "баз" if self.path == "/" else "таблиц"
+        extra = "" if self.path == "/" else f", {'≈ ' if approx else ''}{rows:,} строк".replace(",", " ")
+        self.status.setText(f"🔒 только чтение — {what}: {n}, {fmt_bytes(size) or '0 Б'}{extra}")
 
 
 class PanelSplitter(QSplitter):
@@ -449,7 +701,8 @@ class TabBar(QTabBar):
         for i in range(self.count()):
             panel = self.tabData(i)
             if panel is not None and not panel.fs.local:
-                p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), REMOTE_TAB_BG)
+                bg = DB_TAB_BG if scheme(panel.fs) == "db" else REMOTE_TAB_BG
+                p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), bg)
         p.end()
 
     def mouseMoveEvent(self, e):
@@ -508,7 +761,8 @@ class PanelSide(QWidget):
         if fs is None:
             got = m.resolve(location, quiet_fail=True)
             fs, location = got if got else (LOCAL, os.path.expanduser("~"))   # сервер недоступен — домой
-        p = FilePanel(fs.existing_dir(location), m.panel_font(), m.icons, m.settings["show_hidden"], fs)
+        cls = DbPanel if scheme(fs) == "db" else FilePanel
+        p = cls(fs.existing_dir(location), m.panel_font(), m.icons, m.settings["show_hidden"], fs)
         p.tab_name, p.side = name, self
         p.activated.connect(m.set_active)
         p.path_changed.connect(lambda _path, p=p: self._on_path(p))
@@ -563,7 +817,8 @@ class PanelSide(QWidget):
         i = self.index_of(p)
         self.bar.setTabText(i, (p.tab_name or posixpath.basename(p.path) or "/").replace("&", "&&"))
         self.bar.setTabToolTip(i, p.uri())
-        self.bar.setTabIcon(i, QIcon() if p.fs.local else self.main.remote_icon())
+        self.bar.setTabIcon(i, QIcon() if p.fs.local else
+                            self.main.db_icons()["db"] if scheme(p.fs) == "db" else self.main.remote_icon())
         self.bar.update()                         # перерисовать подложку
 
     def _on_path(self, p):
@@ -629,6 +884,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings
         self.tray, self.tray_was_max = None, False   # до любых событий окна (changeEvent)
+        self.tray_last_click = self.tray_restoring_until = 0.0
         self.icons = Icons(settings["icons"])
         self.setWindowTitle("TCLinux")
 
@@ -707,19 +963,32 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         # удалённые файлы, открытые в редакторе: (prefix, путь) -> сведения
         self.tmpdir, self.watches = None, {}
+        # базы данных: подключения (без паролей), пароли, SSH-туннели (sftp-префикс, хост, порт) -> Tunnel
+        self.db_conns = dbconf.load()
+        self.secrets = dbconf.Secrets()
+        self.tunnels = {}
         self.watch_timer = QTimer(self)
         self.watch_timer.timeout.connect(self.check_watches)
         self.watch_timer.start(1500)
 
     def _build_menu(self):
         mb = self.menuBar()
-        for name in ["Файлы", "Выделение", "Команды"]:
+        for name in ["Файлы", "Выделение"]:
             mb.addMenu(name)
+        m = mb.addMenu("Команды")
+        a = m.addAction("Терминал", self.op_terminal)
+        a.setShortcut(QKeySequence("Ctrl+C"))
+        a.setShortcutContext(Qt.WidgetShortcut)    # подпись в меню; сама клавиша ловится в списке файлов
+        m.addAction("Редактировать путь", lambda: self.active.header.start_edit()).setShortcut(QKeySequence("Ctrl+L"))
         m = mb.addMenu("Сеть")
         a = m.addAction("Подключиться по SFTP…", self.op_connect)
         a.setShortcut(QKeySequence("Ctrl+F"))
         a = m.addAction("Отключиться", self.op_disconnect)
         a.setShortcut(QKeySequence("Ctrl+Shift+F"))
+        m.addSeparator()
+        a = m.addAction("Открыть базу данных…", self.op_db_open)
+        a.setShortcut(QKeySequence("Ctrl+B"))
+        m.addAction("Базы данных…", self.op_db_conns)
         mb.addMenu("Вид")
         m = mb.addMenu("Конфигурация")
         m.addAction("Настройки…", self.op_settings)
@@ -858,27 +1127,44 @@ class MainWindow(QMainWindow):
         return self.tray is not None and self.settings["minimize_to_tray"]
 
     def _on_tray(self, reason):
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
-            if self.isVisible() and not self.isMinimized():
-                self.hide_to_tray()
-            else:
-                self.show_from_tray()
+        if reason not in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick, QSystemTrayIcon.MiddleClick):
+            return
+        # Двойной клик Qt присылает как Trigger + DoubleClick — без этой паузы окно
+        # показалось бы и тут же спряталось обратно
+        now = time.monotonic()
+        if now - self.tray_last_click < 0.5:
+            return
+        self.tray_last_click = now
+        if self.isVisible() and not self.isMinimized():
+            self.hide_to_tray()
+        else:
+            self.show_from_tray()
 
     def hide_to_tray(self):
         self.tray_was_max = self.isMaximized()
         self.hide()
 
     def show_from_tray(self):
-        if self.tray_was_max:
-            self.showMaximized()
-        else:
-            self.showNormal()
+        # Окно ушло в трей «свёрнутым», и оконный менеджер это помнит: если просто показать,
+        # оно появится свёрнутым, Qt получит «свернулось» — и changeEvent спрячет его обратно.
+        # Поэтому: на секунду глушим уход в трей, показываем и уже ПОКАЗАННОЕ разворачиваем.
+        self.tray_restoring_until = time.monotonic() + 1.0
+        self.show()
+        self.setWindowState((self.windowState() & ~Qt.WindowMinimized)
+                            | (Qt.WindowMaximized if self.tray_was_max else Qt.WindowNoState))
+        self._to_front()
+        QTimer.singleShot(150, self._to_front)   # некоторые WM применяют состояние с задержкой
+
+    def _to_front(self):
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
         self.raise_()
         self.activateWindow()
 
     def changeEvent(self, e):
         # «Свернуть» → вместо панели задач уходим в трей
-        if e.type() == QEvent.WindowStateChange and self.isMinimized() and self.tray_enabled():
+        if (e.type() == QEvent.WindowStateChange and self.isMinimized() and self.tray_enabled()
+                and time.monotonic() > self.tray_restoring_until):
             self.tray_was_max = bool(e.oldState() & Qt.WindowMaximized)
             QTimer.singleShot(0, self.hide)   # прятать прямо внутри события смены состояния нельзя
         super().changeEvent(e)
@@ -887,6 +1173,11 @@ class MainWindow(QMainWindow):
         if not self.finish_remote_edits():
             e.ignore()
             return
+        for c in self.db_conns:
+            dbfs = REGISTRY.find(f"db://{c.name}")
+            if dbfs is not None:
+                dbfs.close()
+        self.close_tunnels()
         maxed = self.tray_was_max if self.isHidden() else self.isMaximized()
         # у распахнутого окна берём «обычный» размер — чтобы после «восстановить» он был прежним
         g = self.normalGeometry() if maxed else self.geometry()
@@ -906,12 +1197,16 @@ class MainWindow(QMainWindow):
 
     # ---------- F4 ----------
     def op_edit(self):
+        if not self.files_only("Редактирование"):
+            return
         it = self.active.tree.currentItem()
         if it and not it.data(0, ROLE_ISDIR):
             self.open_in_editor(self.active.fs, it.data(0, ROLE_PATH))
 
     def op_new_file(self):
         """Shift+F4: спросить имя, создать пустой файл (если его ещё нет) и открыть в редакторе."""
+        if not self.files_only("Создание файла"):
+            return
         it = self.active.tree.currentItem()
         default = os.path.basename(it.data(0, ROLE_PATH)) if it and not it.data(0, ROLE_ISDIR) else ""
         name = self.ask_text("Новый файл", "Имя файла (можно dir/file.txt; если файл есть — просто откроется):",
@@ -950,8 +1245,29 @@ class MainWindow(QMainWindow):
                                 f"Не удалось запустить редактор:\n{getattr(e, 'strerror', None) or e}\n\n"
                                 "Проверь Конфигурация → Настройки.")
 
+    # ---------- терминал ----------
+    def op_terminal(self):
+        """Терминал в каталоге активной панели; для панели на сервере — ssh туда же."""
+        if not self.files_only("Терминал"):
+            return
+        a = self.active
+        try:
+            if a.fs.local:
+                cmd, cwd = terminal_command(self.settings), a.path
+            else:
+                cmd, cwd = terminal_command(self.settings, ssh_shell_command(a.fs.alias, a.path)), \
+                    os.path.expanduser("~")
+            subprocess.Popen(cmd, cwd=cwd, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось открыть терминал:\n{getattr(e, 'strerror', None) or e}\n\n"
+                                "Укажи терминал в Конфигурация → Настройки.")
+
     # ---------- F3 ----------
     def op_view(self):
+        if scheme(self.active.fs) == "db":
+            self.statusBar().showMessage("Просмотр таблицы (F3) — следующий шаг", 4000)
+            return
         it = self.active.tree.currentItem()
         if not it or it.data(0, ROLE_ISDIR):
             return
@@ -1135,6 +1451,17 @@ class MainWindow(QMainWindow):
         try:
             return REGISTRY.parse(location, cwd_fs, cwd)
         except LocationError as e:
+            if location.startswith("db://"):
+                name = location[len("db://"):].split("/", 1)[0]
+                conf = next((c for c in self.db_conns if c.name == name), None)
+                if conf is None:
+                    if not quiet_fail:
+                        QMessageBox.warning(self, "TCLinux", f"Нет подключения к базе с именем «{name}» (Сеть → Базы данных…)")
+                    return None
+                if quiet_fail and self.secrets.get(conf) is None:
+                    return None             # при запуске не спрашиваем пароли — вкладка откроется дома
+                self.db_fs(conf)
+                return REGISTRY.parse(location, cwd_fs, cwd)
             if location.startswith("sftp://"):
                 alias = location[len("sftp://"):].split("/", 1)[0]
                 if self.connect(alias, quiet_fail):
@@ -1212,6 +1539,13 @@ class MainWindow(QMainWindow):
         fs = self.active.fs
         if fs.local:
             return
+        if scheme(fs) == "db":
+            self.db_disconnect(fs)
+            return
+        for c in self.db_conns:                # базы, открытые через этот сервер, без него не живут
+            dbfs = REGISTRY.find(f"db://{c.name}")
+            if dbfs is not None and c.ssh == fs.alias:
+                self.db_disconnect(dbfs)
         home = os.path.expanduser("~")
         for p in self.all_panels():        # все вкладки на этом сервере — домой
             if p.fs is fs:
@@ -1220,12 +1554,168 @@ class MainWindow(QMainWindow):
         gone = [k for k, w in self.watches.items() if w["fs"] is fs]
         for k in gone:
             del self.watches[k]
+        self.close_tunnels(fs.prefix)       # туннели к базам через этот сервер — тоже закрыть
         REGISTRY.remove(fs)
         fs.close()
         msg = f"Отключено: {fs.alias}"
         if gone:
             msg += f" — правки в {len(gone)} открытых файл(ах) больше не будут загружаться на сервер"
         self.statusBar().showMessage(msg, 8000)
+
+    # ---------- базы данных ----------
+    def op_db_conns(self):
+        try:
+            import sftpfs
+            hosts = sftpfs.config_hosts()
+        except Exception:
+            hosts = []
+        d = DbConnectionsDialog(self.db_conns, self.secrets, hosts, self.db_test, self)
+        if d.exec() != QDialog.Accepted:
+            return                                   # отмена — введённые пароли тоже забыты
+        by_id = {c.id: c for c in d.conns}
+        for c in d.removed:
+            self.secrets.forget(c)
+        for cid in d.forget:                         # сняли «запомнить» — убрать из хранилища
+            if cid in by_id:
+                pw = self.secrets.mem.get(cid)
+                self.secrets.forget(by_id[cid])
+                if pw is not None:
+                    self.secrets.mem[cid] = pw       # на этот сеанс в памяти оставим
+        for cid, pw in d.passwords.items():
+            if cid in by_id:
+                self.secrets.put(by_id[cid], pw)
+        self.db_conns = d.conns
+        try:
+            dbconf.save(self.db_conns)
+        except OSError as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось сохранить подключения:\n{e.strerror or e}")
+
+    def ask_db_password(self, conf):
+        pw, ok = QInputDialog.getText(QApplication.activeWindow() or self, "Пароль к базе", f"{conf.where()}\n\nПароль:", QLineEdit.Password)
+        return pw if ok else None
+
+    def db_endpoint(self, conf):
+        """Куда реально стучаться драйверу: напрямую или в локальный конец SSH-туннеля."""
+        if not conf.ssh:
+            return conf.host, conf.port, None
+        fs = self.connect(conf.ssh)                  # то же SSH-подключение, что у SFTP-панелей
+        if not fs:
+            raise dbdrv.DbError(f"нет SSH-подключения к {conf.ssh}")
+        transport = fs.client.get_transport()
+        key = (fs.prefix, conf.host, conf.port)
+        t = self.tunnels.get(key)
+        if t is None or not t.alive or t.transport is not transport:
+            if t:
+                t.close()
+            t = self.tunnels[key] = Tunnel(transport, conf.host, conf.port)
+        return "127.0.0.1", t.port, t
+
+    def db_open(self, conf, password, remember=False):
+        """Открыть сеанс (только чтение, подтверждённое базой). None — пользователь отменил.
+        remember — после успешного входа запомнить пароль (в памяти; в keyring — если так настроено)."""
+        if password is None:
+            password = self.ask_db_password(conf)
+            if password is None:
+                return None
+        host, port, tun = self.db_endpoint(conf)
+        try:
+            # окно прогресса — поверх того окна, откуда спросили (например, диалога «Базы»)
+            s = run_bg(QApplication.activeWindow() or self, f"Подключение к базе {conf.name}",
+                       lambda ui: dbdrv.open_session(conf, password, host, port), delay=0.3, abandon=True)
+            if s is not None and remember:
+                self.secrets.put(conf, password)
+            return s
+        except fileops.Cancelled:
+            return None
+        except Exception as e:
+            if tun and tun.last_error:               # настоящая причина часто на стороне SSH
+                raise dbdrv.DbError(f"{e}\n\nSSH-туннель: {tun.last_error}") from e
+            raise
+
+    def db_test(self, conf, password):
+        s = self.db_open(conf, password)          # проверка пароль не запоминает — это сделает OK
+        if s is None:
+            return None
+        try:
+            if s.can_write is True:
+                rights = ("⚠ У пользователя ЕСТЬ права на запись. Сейчас данные защищает режим сеанса; "
+                          "надёжнее завести отдельного пользователя только с SELECT.")
+            elif s.can_write is False:
+                rights = "✔ У пользователя нет прав на запись."
+            else:
+                rights = "Права пользователя на запись определить не удалось."
+            return (f"{conf.where()}\n\nСервер: {s.version}\n"
+                    f"✔ Режим сеанса: только чтение — подтверждён сервером.\n{rights}")
+        finally:
+            s.close()
+
+    def db_fs(self, conf):
+        """DbFS для подключения (одна на имя); сеансы откроет панель, когда понадобятся."""
+        fs = REGISTRY.find(f"db://{conf.name}")
+        if fs is None:
+            def opener(dbname, conf=conf):
+                # у PostgreSQL сеанс привязан к базе — подключаемся к ней тем же пользователем
+                c = dataclasses.replace(conf, database=dbname) if conf.kind == "postgres" and dbname else conf
+                return self.db_open(c, self.secrets.get(conf), remember=True)
+            fs = DbFS(conf, opener)
+            REGISTRY.add(fs.prefix, fs)
+        return fs
+
+    def op_db_open(self):
+        """Ctrl+B: выбрать подключение и открыть базу в новой вкладке активной стороны.
+        Из SSH-панели предлагаются подключения через этот же сервер."""
+        if not self.db_conns:
+            if QMessageBox.question(self, "Базы данных", "Подключений к базам пока нет. "
+                                    "Открыть «Сеть → Базы данных…»?") == QMessageBox.Yes:
+                self.op_db_conns()
+            return
+        a = self.active
+        ssh = a.fs.alias if scheme(a.fs) == "sftp" else ""
+        conns = [c for c in self.db_conns if c.ssh == ssh] if ssh else list(self.db_conns)
+        label = f"Подключения через {ssh}:" if ssh else "Подключение:"
+        if ssh and not conns:
+            conns, label = list(self.db_conns), f"Через {ssh} подключений нет — все подключения:"
+        items = [f"{c.name}   —   {c.where()}" for c in conns]
+        choice, ok = QInputDialog.getItem(self, "Открыть базу данных (Ctrl+B)", label, items, 0, False)
+        if not ok:
+            return
+        conf = conns[items.index(choice)]
+        fs = self.db_fs(conf)
+        try:
+            if not fs.ensure("/"):          # пароль/подключение — до создания вкладки, чтобы не плодить пустые
+                return
+        except Exception as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось подключиться к {conf.where()}:\n\n{e}")
+            return
+        side = a.side
+        side.add_tab("/", "", index=side.bar.currentIndex() + 1, fs=fs)
+
+    def db_disconnect(self, fs):
+        """Закрыть вкладки базы, её сеансы и забыть подключение до следующего Ctrl+B."""
+        home = os.path.expanduser("~")
+        for side in (self.lside, self.rside):
+            for p in list(side.panels()):
+                if p.fs is fs:
+                    if side.bar.count() == 1:   # последняя вкладка стороны — сначала откроем домашний
+                        side.add_tab(home, "", fs=LOCAL)
+                    side.close_tab(side.index_of(p))
+        REGISTRY.remove(fs)
+        fs.close()
+        self.statusBar().showMessage(f"Отключено: db://{fs.alias}", 4000)
+
+    def db_icons(self):
+        return db_icons()
+
+    def files_only(self, what="Это действие"):
+        """Файловые операции на панели базы — запрещены: там только чтение."""
+        if scheme(self.active.fs) == "db":
+            self.statusBar().showMessage(f"{what} недоступно в панели базы данных — там только чтение", 5000)
+            return False
+        return True
+
+    def close_tunnels(self, prefix=None):
+        for key in [k for k in self.tunnels if prefix is None or k[0] == prefix]:
+            self.tunnels.pop(key).close()
 
     # ---------- закладки ----------
     def bookmarks(self):
@@ -1297,6 +1787,8 @@ class MainWindow(QMainWindow):
 
     # ---------- F5 / F6 / Shift+F6 ----------
     def op_transfer(self, move: bool, target: str | None = None):
+        if not self.files_only("Копирование и перемещение"):
+            return
         src = self.active.selected_paths()
         if not src:
             return
@@ -1313,6 +1805,9 @@ class MainWindow(QMainWindow):
         except fileops.OpError as e:
             QMessageBox.warning(self, "TCLinux", str(e))
             return
+        if scheme(dst_fs) == "db":
+            QMessageBox.warning(self, "TCLinux", "Копировать файлы в базу данных нельзя.")
+            return
         errors = self.bg("Перемещение" if move else "Копирование",
                          lambda ui: fileops.Transfer(ui, move, a.fs, dst_fs).run(pairs))
         self.after_op(errors)
@@ -1321,6 +1816,8 @@ class MainWindow(QMainWindow):
             self.active.load(self.active.path, select=os.path.basename(pairs[0][1]))
 
     def op_rename(self):
+        if not self.files_only("Переименование"):
+            return
         it = self.active.current_path()
         if not it or it == posixpath.dirname(self.active.path):   # [..]
             return
@@ -1332,6 +1829,8 @@ class MainWindow(QMainWindow):
 
     # ---------- F7 ----------
     def op_mkdir(self):
+        if not self.files_only("Создание каталога"):
+            return
         name = self.ask_text("Новый каталог", "Имя каталога (можно a/b/c):")
         if not name:
             return
@@ -1351,6 +1850,8 @@ class MainWindow(QMainWindow):
 
     # ---------- F8 / Shift+F8 / Del ----------
     def op_delete(self, permanent: bool = False):
+        if not self.files_only("Удаление"):
+            return
         src = self.active.selected_paths()
         if not src:
             return
@@ -1406,6 +1907,14 @@ def main():
     app.setDesktopFileName("tclinux")    # Wayland связывает окно с tclinux.desktop (иконка в доке)
     app.setWindowIcon(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tclinux.svg")))
     app.setQuitOnLastWindowClosed(False)   # иначе закрытие F3-окна при спрятанном главном завершит программу
+    # Белые поля ввода и списки во всех окнах (тема рисует их серыми — выглядят заблокированными).
+    # Группу Disabled не трогаем: заблокированные поля должны остаться серыми.
+    pal = app.palette()
+    for g in (QPalette.Active, QPalette.Inactive):
+        pal.setColor(g, QPalette.Base, QColor("white"))
+        pal.setColor(g, QPalette.AlternateBase, QColor("#F6F6F6"))
+        pal.setColor(g, QPalette.Text, QColor("black"))
+    app.setPalette(pal)
     # пути из командной строки открываются вместо сохранённых вкладок этой стороны
     left = sys.argv[1] if len(sys.argv) > 1 else None
     right = sys.argv[2] if len(sys.argv) > 2 else None
