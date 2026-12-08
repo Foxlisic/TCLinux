@@ -8,7 +8,7 @@ pygments один раз разбирает весь текст на токен�
 занимают 2 единицы), а у Python — в символах. Поэтому длины считаем в UTF-16.
 """
 try:
-    from pygments.lexers import get_lexer_for_filename, guess_lexer
+    from pygments.lexers import get_lexer_by_name, get_lexer_for_filename, guess_lexer
     from pygments.lexers.special import TextLexer
     from pygments.styles import get_style_by_name
     from pygments.util import ClassNotFound
@@ -41,6 +41,17 @@ def lexer_for(path: str, sample: str):
     if isinstance(lx, TextLexer) or lx.name in NOT_CODE:
         return None
     return lx
+
+
+def lexer_by_name(name: str):
+    """Лексер по языку блока ```lang (python, bash, sql, php…); неизвестный — None."""
+    if not AVAILABLE or not name:
+        return None
+    try:
+        lx = get_lexer_by_name(name.strip().lower(), **_opts())
+    except ClassNotFound:
+        return None
+    return None if isinstance(lx, TextLexer) else lx
 
 
 def normalize(text: str) -> str:

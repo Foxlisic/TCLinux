@@ -4,12 +4,46 @@
 Локальные файлы и SFTP в одних панелях, вкладки и закладки, просмотр с markdown и подсветкой кода,
 базы данных MySQL/PostgreSQL с защитой данных. Версия — в `version.py`, история — [CHANGELOG.md](CHANGELOG.md).
 
+## Установка
+
+Нужен Python 3.10+. Пакеты:
+
+| Пакет | Зачем | Без него |
+|---|---|---|
+| `PySide6` | интерфейс (Qt6) | **не запустится** |
+| `pygments` | подсветка кода в F3 | код открывается как текст |
+| `paramiko` | SFTP-панели, SSH-туннель к БД | нет SFTP и баз через SSH |
+| `pymysql` | MySQL / MariaDB | нет подключений MySQL |
+| `psycopg[binary]` | PostgreSQL | нет подключений PostgreSQL |
+| `keyring` | пароли БД в системном хранилище | пароль спрашивается на каждый сеанс |
+
+Системное: `gio` (пакет `libglib2.0-bin`, обычно уже есть) — для удаления в корзину.
+
+**Вариант 1 — venv (рекомендуется):** свежие версии, систему не трогает.
+
+```bash
+python3 -m venv ~/.venvs/tclinux
+~/.venvs/tclinux/bin/pip install -r requirements.txt   # всё сразу
+PYTHON=~/.venvs/tclinux/bin/python ./install.sh        # ярлык — с этим python
+```
+
+**Вариант 2 — пакеты дистрибутива** (Debian 13+ / Ubuntu 24.04+):
+
+```bash
+sudo apt install python3-pyside6.qtwidgets python3-pygments python3-paramiko \
+                 python3-pymysql python3-psycopg python3-keyring
+./install.sh
+```
+
+`pip install --user …` в свежих Debian/Ubuntu запрещён (PEP 668: «externally-managed-environment») —
+поэтому venv. Можно ставить и выборочно: `pip install PySide6 paramiko`. Чего не хватает, видно сразу: без драйвера подключение к БД скажет, какой пакет поставить.
+
 ## Запуск
 
 ```bash
-pip install PySide6          # или: sudo apt install python3-pyside6.qtwidgets
 python3 tclinux.py           # слева ~, справа /
 python3 tclinux.py ~/proj /tmp
+~/.venvs/tclinux/bin/python tclinux.py    # если ставил в venv
 ```
 
 ## Установка на рабочий стол / в меню
@@ -18,7 +52,7 @@ python3 tclinux.py ~/proj /tmp
 ./install.sh              # меню приложений + ярлык на рабочем столе
 ./install.sh --default    # + файловый менеджер по умолчанию («Открыть папку» из браузера и т.п.)
 ./install.sh --uninstall  # убрать (и вернуть прежний менеджер)
-PYTHON=~/venv/bin/python ./install.sh   # если PySide6 стоит в venv
+PYTHON=~/.venvs/tclinux/bin/python ./install.sh   # если пакеты стоят в venv
 ```
 
 Скрипт пишет `~/.local/share/applications/tclinux.desktop` с абсолютными путями к python
@@ -238,7 +272,7 @@ SELECT created_at, author, db_user, table_name, action, status FROM tclinux_ddl_
   `db_struct.py` — окна изменения структуры.
 - `ddllog.py` — журнал `tclinux_ddl_log` и запись в Laravel `migrations` (тест `tests/test_ddllog.py`);
   `laravel.py` — генератор миграций (тест `tests/test_laravel.py`, нужен `php` для `php -l`).
-- `version.py` — версия; история — `CHANGELOG.md`.
+- `version.py` — версия; история — `CHANGELOG.md`; зависимости — `requirements.txt`.
 - `sqlguard.py` — проверка SQL консоли (тест `tests/test_sqlguard.py`); `db_viewer.py` — окно F3 по таблице.
 - `dbfs.py` — база как «файловая система» для панели, без методов записи (тест `tests/test_dbfs.py`).
 - `dbconf.py`, `dbdrv.py`, `tunnel.py` — подключения к БД, сеанс «только чтение», SSH-туннель (без Qt, тест `tests/test_db.py`).

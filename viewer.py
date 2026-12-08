@@ -11,7 +11,8 @@ import stat
 from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase,
                            QGuiApplication, QKeySequence, QPainter, QPalette, QSyntaxHighlighter,
-                           QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat)
+                           QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
+                           QTextFrameFormat)
 from PySide6.QtWidgets import (QAbstractScrollArea, QInputDialog, QMainWindow,
                                QPlainTextEdit, QStackedWidget, QTextBrowser)
 
@@ -21,6 +22,9 @@ TEXT_LIMIT = 8 << 20
 DEFAULT_SIZE = 12                     # Ctrl+0
 INLINE_CODE_BG = QColor("#ECECEC")    # `такие` фрагменты в markdown
 CODE_BLOCK_BG = QColor("#F5F5F5")     # блоки ``` ```
+CODE_BORDER = QColor("#E0E0E0")
+CODE_PADDING = 10                     # внутренний отступ блока кода, px
+INLINE_PAD = "\u2009"                 # тонкий пробел по краям `инлайн-кода`
 ENCODINGS = ["utf-8", "cp1251", "cp866", "koi8-r", "latin-1"]
 MD_EXT = {".md", ".markdown", ".mdown", ".mkd", ".mkdn"}   # открываются сразу в режиме 2
 RU_FREQ = set("оеаинтсрвлОЕАИНТСРВЛ")   # частые русские буквы — для угадывания 8-битной кодировки
@@ -33,6 +37,39 @@ def make_white(w):
         pal.setColor(g, QPalette.Base, QColor("white"))
         pal.setColor(g, QPalette.Text, QColor("black"))
     w.setPalette(pal)
+
+
+def _block_texts(first, last):
+    b = first
+    while True:
+        yield b.text()
+        if b == last:
+            return
+        b = b.next()
+
+
+def _token_format(table, ttype):
+    f = QTextCharFormat()
+    st = syntax.style_for(table, ttype)
+    if st:
+        color, bold, italic = st
+        if color:
+            f.setForeground(QColor(color))
+        if bold:
+            f.setFontWeight(QFont.Bold)
+        if italic:
+            f.setFontItalic(True)
+    return f
+
+
+class MdBrowser(QTextBrowser):
+    """Markdown: при копировании убираем тонкие пробелы, добавленные вокруг `инлайн-кода`."""
+
+    def createMimeDataFromSelection(self):
+        md = super().createMimeDataFromSelection()
+        if md.hasText():
+            md.setText(md.text().replace(INLINE_PAD, ""))
+        return md
 
 
 class TokenHighlighter(QSyntaxHighlighter):
@@ -201,7 +238,7 @@ class ViewerWindow(QMainWindow):
         # Markdown рендерит сам Qt (md4c внутри QTextDocument): заголовки, списки, таблицы,
         # [x]-задачи, код — без внешних зависимостей. Шрифт — обычный, размер — как у просмотрщика.
         self.mono = mono
-        self.md = QTextBrowser()
+        self.md = MdBrowser()
         self.md.setFont(QFont())                  # обычный шрифт; размер выставит _apply_size
         self.md.setOpenLinks(False)              # ссылки разбираем сами: http — в браузер, .md — тут же
         self.md.anchorClicked.connect(self._on_link)
@@ -348,36 +385,84 @@ class ViewerWindow(QMainWindow):
         self.md_loaded_as = self.encoding
 
     def _shade_code(self):
-        """Qt рендерит `код` и ```блоки``` моноширинным шрифтом, но без фона. Добавляем:
-        блокам кода — фон на всю ширину, `инлайн-коду` — серую подложку под текстом.
-        Сначала собираем диапазоны, потом красим: правка формата во время обхода дробит фрагменты."""
+        """Qt рендерит `код` и ```блоки``` моноширинным шрифтом, но без фона и отступов. Добавляем:
+        - блок кода (подряд идущие строки — у Qt это отдельные абзацы) переносим в рамку QTextFrame
+          с фоном и внутренним отступом; если у ``` указан язык — красим pygments;
+        - `инлайн-коду` — серую подложку и по тонкому пробелу (U+2009) с той же подложкой по краям:
+          у символов нет padding, а так текст не прилипает к краю фона. При копировании они убираются.
+        Сначала собираем диапазоны, потом правим с конца документа: вставка сдвигает позиции дальше."""
         doc = self.md.document()
-        blocks, spans = [], []
+        groups, spans = [], []                  # groups: [первый, последний блок, язык]
         b = doc.begin()
         while b.isValid():
             bf = b.blockFormat()
             ranges = [r for r in b.textFormats() if self._is_mono(r.format)]
-            fenced = bf.hasProperty(QTextFormat.BlockCodeFence) or bf.hasProperty(QTextFormat.BlockCodeLanguage)
-            whole = b.length() > 1 and sum(r.length for r in ranges) >= b.length() - 1   # отступный блок кода
-            if fenced or whole:
-                blocks.append(b.position())
+            # BlockCodeLanguage (пусть пустой) Qt ставит и ```блокам, и блокам с отступом в 4 пробела;
+            # строка целиком из `кода` (в том числе ячейка таблицы) — это инлайн, не блок
+            if bf.hasProperty(QTextFormat.BlockCodeFence) or bf.hasProperty(QTextFormat.BlockCodeLanguage):
+                lang = bf.stringProperty(QTextFormat.BlockCodeLanguage)
+                g = groups[-1] if groups else None
+                if g and g[1].next() == b and g[2] == lang:
+                    g[1] = b
+                else:
+                    groups.append([b, b, lang])
             else:
                 spans += [(b.position() + r.start, r.length) for r in ranges]
             b = b.next()
+        edits = [(first.position(), "block", (first, last, lang)) for first, last, lang in groups] + \
+                [(start, "span", n) for start, n in spans]
         cur = QTextCursor(doc)
         cur.beginEditBlock()
-        bfmt = QTextBlockFormat()
-        bfmt.setBackground(CODE_BLOCK_BG)
-        for pos in blocks:
-            cur.setPosition(pos)
-            cur.mergeBlockFormat(bfmt)
+        for pos, kind, arg in sorted(edits, key=lambda e: e[0], reverse=True):
+            if kind == "span":
+                self._pad_inline(cur, pos, arg)
+            else:
+                self._code_frame(cur, *arg)
+        cur.endEditBlock()
+
+    @staticmethod
+    def _pad_inline(cur, start, n):
         cfmt = QTextCharFormat()
         cfmt.setBackground(INLINE_CODE_BG)
-        for start, n in spans:
-            cur.setPosition(start)
-            cur.setPosition(start + n, QTextCursor.KeepAnchor)
-            cur.mergeCharFormat(cfmt)
-        cur.endEditBlock()
+        cur.setPosition(start)
+        cur.setPosition(start + n, QTextCursor.KeepAnchor)
+        cur.mergeCharFormat(cfmt)
+        mono = cur.charFormat()                 # формат последнего символа фрагмента
+        cur.setPosition(start + n)
+        cur.insertText(INLINE_PAD, mono)
+        cur.setPosition(start + 1)
+        mono = cur.charFormat()                 # формат первого символа
+        cur.setPosition(start)
+        cur.insertText(INLINE_PAD, mono)
+
+    def _code_frame(self, cur, first, last, lang):
+        text = "\n".join(_block_texts(first, last))
+        start, end = first.position(), last.position() + last.length() - 1
+        lx = syntax.lexer_by_name(lang) if lang else None
+        if lx and len(text) <= syntax.HIGHLIGHT_LIMIT:
+            table, cache = syntax.style_table(), {}
+            b, line = first, 0
+            for ln, items in sorted(syntax.token_spans(text, lx).items()):
+                while line < ln:
+                    b, line = b.next(), line + 1
+                for col, n, ttype in items:
+                    f = cache.get(ttype)
+                    if f is None:
+                        f = cache[ttype] = _token_format(table, ttype)
+                    cur.setPosition(b.position() + col)
+                    cur.setPosition(b.position() + col + n, QTextCursor.KeepAnchor)
+                    cur.mergeCharFormat(f)
+        ff = QTextFrameFormat()
+        ff.setBackground(CODE_BLOCK_BG)
+        ff.setBorder(1)
+        ff.setBorderBrush(CODE_BORDER)
+        ff.setBorderStyle(QTextFrameFormat.BorderStyle_Solid)
+        ff.setPadding(CODE_PADDING)
+        ff.setTopMargin(2)
+        ff.setBottomMargin(2)
+        cur.setPosition(start)
+        cur.setPosition(end, QTextCursor.KeepAnchor)
+        cur.insertFrame(ff)                     # выделение переезжает внутрь рамки
 
     @staticmethod
     def _is_mono(fmt):
