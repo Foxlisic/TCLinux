@@ -87,6 +87,19 @@ class FakeCur:
             s.res = [(c.ro,)]
         elif sql == "SELECT @@SESSION.tx_read_only": s.res = [(c.ro,)]
         elif sql == "SELECT VERSION()": s.res = [("8.0.36",)]
+        elif sql == "SELECT CONNECTION_ID()": s.res = [(777,)]
+        elif sql.startswith("USE "): c.db = sql[4:]
+        elif sql.startswith("KILL QUERY"): c.killed = sql
+        elif sql in ("START TRANSACTION READ WRITE", "BEGIN READ WRITE"): c.tx = "open"
+        elif sql == "COMMIT": c.tx = "commit"
+        elif sql == "ROLLBACK": c.tx = "rollback"
+        elif sql.startswith("WRITESQL"):
+            if "fail" in sql: raise Exception("deadlock")
+            s.rowcount = 0 if "none" in sql else 7
+        elif sql == "SHOW default_transaction_read_only": s.res = [("on" if c.ro else "off",)]
+        elif sql.startswith("USERSQL"):                     # «пользовательский» запрос теста
+            if "drop-ro" in sql: c.ro = 0                    # имитация обхода защиты на сервере
+            s.res = [(1, "a"), (2, "b"), (3, "c")]
         elif sql == "SHOW GRANTS": s.res = [(g,) for g in c.grants]
         elif sql == "SHOW transaction_read_only": s.res = [("on" if c.ro else "off",)]
         elif sql == "SHOW server_version": s.res = [("16.2",)]
@@ -94,7 +107,9 @@ class FakeCur:
         elif "role_table_grants" in sql: s.res = [(False,)]
         else: raise Exception("unexpected " + sql)
         if s.res is not None: s.description = [("x",)]
+    rowcount = -1
     def fetchone(s): r = s.res; s.res = None; return r[0]
+    def fetchmany(s, n): r = s.res[:n]; s.res = None; return r
     def fetchall(s): r = s.res; s.res = None; return r
     def close(s): pass
 class FakeConn:
@@ -144,4 +159,53 @@ assert made[0].closed
 # нет драйвера — понятная ошибка с подсказкой
 try: dbdrv.open_session(my, "pw", "h", 1); assert 0
 except dbdrv.DriverMissing as e: assert "pip install pymysql" in str(e)
+# ---------- запрос из консоли: USE, проверка режима после, отмена ----------
+mod, made = driver()
+s = dbdrv.open_session(my, "pw", "h", 1, drivers={"mysql": mod})
+cols, rows, _ = s.run_user("USERSQL select", use_db="ap`p", max_rows=2)
+assert rows == [(1, "a"), (2, "b")] and made[0].db == "`ap``p`"              # имя базы экранировано
+assert made[0].log[-1] == "SELECT @@SESSION.transaction_read_only"         # после запроса — проверка режима
+try:
+    s.run_user("USERSQL drop-ro"); assert 0
+except dbdrv.ReadOnlyLost:
+    pass
+assert made[0].closed and s.closed                                          # режим пропал — сеанс закрыт
+try:
+    s.run_user("USERSQL again"); assert 0
+except dbdrv.DbError:
+    pass
+s = dbdrv.open_session(my, "pw", "h", 1, drivers={"mysql": mod})
+s.cancel()                                                                  # отмена: отдельное соединение, KILL QUERY своего id
+k = made[-1]
+assert k.log == ["SET SESSION TRANSACTION READ ONLY", "KILL QUERY 777"] and k.closed and not made[-2].closed
+# PostgreSQL: после запроса проверяется default_transaction_read_only (его снял бы set_config)
+mod, made = driver()
+s = dbdrv.open_session(pg, "pw", "h", 1, drivers={"postgres": mod})
+assert s.ro_check == ("SHOW default_transaction_read_only", "on")
+s.run_user("USERSQL x")
+try:
+    s.run_user("USERSQL drop-ro"); assert 0
+except dbdrv.ReadOnlyLost:
+    pass
+# ---------- запись: транзакция, решение пользователя, откат при любой беде ----------
+mod, made = driver()
+s = dbdrv.open_session(my, "pw", "h", 1, drivers={"mysql": mod}); c = made[0]
+asked = []
+n, ok = s.run_write("WRITESQL upd", "app", lambda k: (asked.append(k), True)[1])
+assert (n, ok) == (7, True) and asked == [7] and c.tx == "commit"
+i = c.log.index("WRITESQL upd")
+assert c.log[i-2:i] == ["USE `app`", "START TRANSACTION READ WRITE"] and c.log[-1] == "SELECT @@SESSION.transaction_read_only"
+n, ok = s.run_write("WRITESQL upd", "app", lambda k: False)           # «откатить»
+assert ok is False and c.tx == "rollback"
+asked.clear()
+n, ok = s.run_write("WRITESQL none", "app", lambda k: (asked.append(k), True)[1])
+assert n == 0 and not ok and not asked and c.tx == "rollback"          # 0 строк — не спрашиваем, откат
+def boom(k): raise RuntimeError("dialog died")
+try: s.run_write("WRITESQL upd", "app", boom); assert 0
+except RuntimeError: pass
+assert c.tx == "rollback"                                              # исключение в решении — откат
+try: s.run_write("WRITESQL fail", "app", lambda k: True); assert 0
+except Exception as e: assert "deadlock" in str(e)
+assert c.tx == "rollback"
+s2 = dbdrv.open_session(pg, "pw", "h", 1, drivers={"postgres": driver()[0]})
 print("db ok")

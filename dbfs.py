@@ -82,6 +82,12 @@ class DbFS(FS):
             raise ConnectionError(f"нет сеанса к {self.uri('/' + (db or ''))}")
         return s
 
+    def drop_session(self, db=None):
+        """Убрать сеанс (например, после ReadOnlyLost) — следующий ensure() откроет новый, снова «только чтение»."""
+        s = self.sessions.pop(self._key(db), None)
+        if s:
+            s.close()
+
     def close(self):
         for s in self.sessions.values():
             s.close()

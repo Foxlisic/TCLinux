@@ -29,6 +29,7 @@ import dbconf
 import dbdrv
 import dataclasses
 from dbfs import DbFS
+from db_viewer import DbTableWindow
 from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
@@ -231,7 +232,7 @@ class FilePanel(QFrame):
         self.tree.setAlternatingRowColors(False)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tree.setSortingEnabled(True)
-        self.tree.sortByColumn(COL_NAME, Qt.AscendingOrder)
+        self.tree.sortByColumn(self.DEFAULT_SORT, Qt.AscendingOrder)
         self._apply_font(font)
         h = self.tree.header()
         h.setStretchLastSection(False)
@@ -308,11 +309,20 @@ class FilePanel(QFrame):
             self.header.setText(self.uri())
             self.header.setCursorPosition(0)
         self._update_header()                 # могли перейти с диска на сервер и обратно
+        self._fit_columns()
         self.update_status()
         self.path_changed.emit(self.uri())
 
     # --- части load(), которые панель базы переопределяет ---
     HEADERS = ["Имя", "Тип", "Размер", "Дата", "Атрибуты"]
+    DEFAULT_SORT = COL_EXT                    # файлы: по типу (внутри — по имени), папки сверху
+
+    def _fit_columns(self):
+        pass
+
+    def _key_hook(self, ev):
+        """Свои клавиши наследника (панель базы). True — нажатие обработано."""
+        return False
 
     def _headers(self, path):
         return self.HEADERS
@@ -539,6 +549,8 @@ class FilePanel(QFrame):
         if t in (QEvent.FocusIn, QEvent.MouseButtonPress):
             self.activated.emit(self)
         if obj is self.tree and t == QEvent.KeyPress:
+            if self._key_hook(ev):
+                return True
             k = ev.key()
             ctrl = bool(ev.modifiers() & Qt.ControlModifier)
             if k == Qt.Key_Tab and ctrl:         # следующая вкладка
@@ -578,8 +590,53 @@ class DbPanel(FilePanel):
     """Панель базы данных. Вкладки, курсор, сортировка, пометки, Ctrl+R — от FilePanel;
     свои только колонки и откуда берутся записи. Ничего не меняет: только чтение."""
 
+    DEFAULT_SORT = COL_NAME
+
+    def _fit_columns(self):
+        """Имя — главное: тянется на всё свободное место. Комментарий — по содержимому,
+        но 100…300 px (иначе длинные комментарии съедают имя); дальше — мышкой."""
+        h = self.tree.header()
+        h.setSectionResizeMode(COL_ATTR, QHeaderView.Interactive)
+        w = self.tree.sizeHintForColumn(COL_ATTR)
+        h.resizeSection(COL_ATTR, max(100, min(300, w)))
+
     def _wrong_kind(self, fs):
         return scheme(fs) != "db"
+
+    def _key_hook(self, ev):
+        # Insert — разрешить/запретить запись в таблицу (в панели базы он не помечает: помечать
+        # там нечего; пометка, если нужна, — пробелом). Случайно Insert не нажать — без вопроса.
+        if ev.key() == Qt.Key_Insert and not ev.modifiers():
+            self.toggle_writable()
+            return True
+        return False
+
+    def toggle_writable(self):
+        """Запись — вручную, по одной таблице, только до конца сеанса (на диск не сохраняется)."""
+        it = self.tree.currentItem()
+        main = self.window()
+        if not it or it.data(0, ROLE_SORT) == ".." or it.data(0, ROLE_ISDIR):
+            main.statusBar().showMessage("Запись разрешается для отдельной таблицы — встань на неё", 4000)
+            return
+        if it.data(COL_DATE, ROLE_SORT) == "view":
+            main.statusBar().showMessage("Представления (view) только для чтения", 4000)
+            return
+        db, name = it.data(0, ROLE_PATH).strip("/").split("/", 1)
+        key, uri = f"{db}.{name}", self.uri(it.data(0, ROLE_PATH))
+        if key in self.fs.writable:
+            self.fs.writable.discard(key)
+            main.statusBar().showMessage(f"🔒 Запись в {uri} выключена", 4000)
+        else:
+            self.fs.writable.add(key)
+            main.statusBar().showMessage(f"✎ Запись в {uri} разрешена до конца сеанса "
+                                         "(каждый запрос — в транзакции, с подтверждением). Выключить — Insert", 8000)
+        on = key in self.fs.writable
+        it.setData(0, ROLE_WRITABLE, on)
+        f = QFont(self.tree.font())
+        f.setBold(on)
+        it.setFont(COL_NAME, f)
+        it.setToolTip(COL_NAME, "Запись разрешена на этот сеанс" if on else "")
+        self._paint(it)
 
     def _headers(self, path):
         if path == "/":
@@ -626,7 +683,7 @@ class DbPanel(FilePanel):
             it.setToolTip(COL_ATTR, e.comment)
         if e.writable:
             it.setToolTip(COL_NAME, "Запись разрешена на этот сеанс")
-        if e.is_dir:
+        if e.is_dir or e.writable:              # базы и таблицы с разрешённой записью — жирным
             f = QFont(self.tree.font())
             f.setBold(True)
             it.setFont(COL_NAME, f)
@@ -885,6 +942,14 @@ class MainWindow(QMainWindow):
         self.settings = settings
         self.tray, self.tray_was_max = None, False   # до любых событий окна (changeEvent)
         self.tray_last_click = self.tray_restoring_until = 0.0
+        # Всё, что нужно для восстановления вкладок (sftp://, db://), — ДО создания панелей:
+        # вкладки при запуске сразу переподключаются и обращаются к этим полям.
+        # удалённые файлы, открытые в редакторе: (prefix, путь) -> сведения
+        self.tmpdir, self.watches = None, {}
+        # базы данных: подключения (без паролей), пароли, SSH-туннели (sftp-префикс, хост, порт) -> Tunnel
+        self.db_conns = dbconf.load()
+        self.secrets = dbconf.Secrets()
+        self.tunnels = {}
         self.icons = Icons(settings["icons"])
         self.setWindowTitle("TCLinux")
 
@@ -961,12 +1026,6 @@ class MainWindow(QMainWindow):
         self.set_active(self.lside.current())
         self.active.tree.setFocus()
         self._setup_tray()
-        # удалённые файлы, открытые в редакторе: (prefix, путь) -> сведения
-        self.tmpdir, self.watches = None, {}
-        # базы данных: подключения (без паролей), пароли, SSH-туннели (sftp-префикс, хост, порт) -> Tunnel
-        self.db_conns = dbconf.load()
-        self.secrets = dbconf.Secrets()
-        self.tunnels = {}
         self.watch_timer = QTimer(self)
         self.watch_timer.timeout.connect(self.check_watches)
         self.watch_timer.start(1500)
@@ -1266,7 +1325,7 @@ class MainWindow(QMainWindow):
     # ---------- F3 ----------
     def op_view(self):
         if scheme(self.active.fs) == "db":
-            self.statusBar().showMessage("Просмотр таблицы (F3) — следующий шаг", 4000)
+            self.op_db_view()
             return
         it = self.active.tree.currentItem()
         if not it or it.data(0, ROLE_ISDIR):
@@ -1705,6 +1764,23 @@ class MainWindow(QMainWindow):
 
     def db_icons(self):
         return db_icons()
+
+    def op_db_view(self):
+        """F3 в панели базы: на таблице — её данные; на базе — пустая консоль SQL к ней."""
+        a = self.active
+        it = a.tree.currentItem()
+        if not it or it.data(0, ROLE_SORT) == "..":
+            return
+        parts = [p for p in it.data(0, ROLE_PATH).split("/") if p]
+        db = parts[0]
+        table = parts[1] if len(parts) > 1 else None
+        try:
+            if not a.fs.ensure(f"/{db}"):   # у PostgreSQL — сеанс к этой базе (может спросить пароль)
+                return
+        except Exception as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось подключиться:\n\n{e}")
+            return
+        DbTableWindow(self, a.fs, db, table, font_size=self.settings["viewer_font_size"]).show()
 
     def files_only(self, what="Это действие"):
         """Файловые операции на панели базы — запрещены: там только чтение."""

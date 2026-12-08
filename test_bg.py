@@ -29,4 +29,16 @@ while time.time() < deadline and "ans" not in out:
 assert out["ans"] == "answer:a->b", out
 time.sleep(0.05); ui.cancel.set(); t.join(2)
 assert out["fin"] == "cancelled" and 0 < ui.done < 999, (out, ui.done)
+# GUI перестал ждать (отмена с abandon) — вопрос из потока сразу даёт Cancelled, поток не виснет
+ui2 = bg.ThreadUI("t")
+res = {}
+def w2():
+    try: ui2.call_gui(lambda: "never"); res["r"] = "answered"
+    except fo.Cancelled: res["r"] = "cancelled"
+t2 = threading.Thread(target=w2); t2.start(); time.sleep(0.05)
+ui2.detached = True; t2.join(2)
+assert res.get("r") == "cancelled" and not t2.is_alive()
+ui3 = bg.ThreadUI("t"); ui3.detached = True
+try: ui3.call_gui(lambda: 1); assert 0
+except fo.Cancelled: pass
 print("bg ok")

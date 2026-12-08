@@ -34,11 +34,102 @@ class ReadOnlyNotConfirmed(DbError):
     pass
 
 
+class ReadOnlyLost(DbError):
+    """После запроса сеанс перестал быть «только чтение» — сеанс уже закрыт."""
+
+
 class Session:
-    def __init__(self, conf: DbConn, raw, version: str, can_write):
+    def __init__(self, conf: DbConn, raw, version: str, can_write, ro_check=None, canceller=None):
         self.conf, self.raw, self.version, self.can_write = conf, raw, version, can_write
         self.lock = threading.Lock()          # один сеанс — один запрос за раз
         self.writable: set[str] = set()       # «база.таблица», где запись разрешена вручную (шаг 4), только в памяти
+        self.ro_check = ro_check              # (sql, ожидаемое значение) — проверка режима после запроса
+        self.canceller = canceller            # как прервать идущий запрос на сервере
+        self.closed = False
+
+    def run_user(self, sql: str, use_db: str | None = None, max_rows: int = 100_000):
+        """Запрос из консоли. Перед ним (MySQL) — USE базы панели; после — проверка, что сеанс
+        по-прежнему «только чтение». Режим снят — закрываем сеанс и бросаем ReadOnlyLost."""
+        with self.lock:
+            if self.closed:
+                raise DbError("сеанс закрыт")
+            cur = self.raw.cursor()
+            try:
+                if use_db and self.conf.kind == "mysql":
+                    cur.execute("USE `" + use_db.replace("`", "``") + "`")
+                cur.execute(sql)
+                cols = [d[0] for d in cur.description] if cur.description else []
+                rows = cur.fetchmany(max_rows) if cur.description else []
+                affected = getattr(cur, "rowcount", -1)
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            self._verify_read_only()
+            return cols, rows, affected
+
+    def run_write(self, sql: str, use_db: str | None, decide):
+        """Запись в явной транзакции: начать READ WRITE, выполнить, спросить decide(изменено строк),
+        COMMIT или ROLLBACK. Любая ошибка или отмена — ROLLBACK. Транзакция не переживает этот вызов.
+        Режим сеанса по умолчанию остаётся «только чтение» — после всего это проверяется."""
+        with self.lock:
+            if self.closed:
+                raise DbError("сеанс закрыт")
+            cur = self.raw.cursor()
+            committed, affected = False, -1
+            try:
+                if self.conf.kind == "mysql":
+                    if use_db:
+                        cur.execute("USE `" + use_db.replace("`", "``") + "`")
+                    cur.execute("START TRANSACTION READ WRITE")   # только эта транзакция пишущая
+                else:
+                    cur.execute("BEGIN READ WRITE")
+                cur.execute(sql)
+                affected = cur.rowcount
+                if affected and affected > 0 and decide(affected):
+                    cur.execute("COMMIT")
+                    committed = True
+                else:
+                    cur.execute("ROLLBACK")
+            except BaseException:
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            self._verify_read_only()
+            return affected, committed
+
+    def _verify_read_only(self):
+        if not self.ro_check:
+            return
+        sql, expected = self.ro_check
+        try:
+            cur = self.raw.cursor()
+            cur.execute(sql)
+            got = cur.fetchone()[0]
+            cur.close()
+        except Exception as e:
+            got = f"ошибка проверки: {e}"
+        if str(got).lower() != expected:
+            self.closed = True
+            self.close()
+            raise ReadOnlyLost(f"после запроса сеанс перестал быть «только чтение» (ответ: {got!r}). "
+                               "Сеанс закрыт, переподключение — заново в режиме чтения.")
+
+    def cancel(self):
+        """Прервать идущий запрос (зовётся из GUI-потока, пока рабочий поток держит lock)."""
+        if self.canceller:
+            try:
+                self.canceller()
+            except Exception:
+                pass
 
     def query(self, sql: str, args=None):
         with self.lock:
@@ -55,6 +146,7 @@ class Session:
                     pass
 
     def close(self):
+        self.closed = True
         try:
             self.raw.close()
         except Exception:
@@ -96,12 +188,13 @@ def _open_mysql(conf, password, host, port, pymysql) -> Session:
                 break
             except Exception:
                 continue
-        ro = None
+        ro, ro_sql = None, None
         # MySQL 8 / MariaDB 11.1+ — transaction_read_only; старые — tx_read_only
         for var in ("@@SESSION.transaction_read_only", "@@SESSION.tx_read_only"):
             try:
                 cur.execute(f"SELECT {var}")
                 ro = cur.fetchone()[0]
+                ro_sql = f"SELECT {var}"
                 break
             except Exception:
                 continue
@@ -109,6 +202,8 @@ def _open_mysql(conf, password, host, port, pymysql) -> Session:
             raise ReadOnlyNotConfirmed(f"MySQL не подтвердил режим «только чтение» (ответ: {ro!r}) — подключение отменено")
         cur.execute("SELECT VERSION()")
         version = str(cur.fetchone()[0])
+        cur.execute("SELECT CONNECTION_ID()")
+        conn_id = int(cur.fetchone()[0])
         can_write = _mysql_can_write(cur)
         cur.close()
     except BaseException:
@@ -117,7 +212,18 @@ def _open_mysql(conf, password, host, port, pymysql) -> Session:
         except Exception:
             pass
         raise
-    return Session(conf, raw, f"MySQL {version}", can_write)
+    def kill():
+        # «KILL QUERY <id>» с отдельного короткого соединения: своё занято идущим запросом.
+        # Оно тоже переводится в «только чтение» — KILL QUERY данных не меняет.
+        k = pymysql.connect(host=host, port=int(port), user=conf.user, password=password,
+                            connect_timeout=CONNECT_TIMEOUT, autocommit=True, client_flag=0)
+        try:
+            c = k.cursor()
+            c.execute("SET SESSION TRANSACTION READ ONLY")
+            c.execute(f"KILL QUERY {conn_id:d}")
+        finally:
+            k.close()
+    return Session(conf, raw, f"MySQL {version}", can_write, ro_check=(ro_sql, "1"), canceller=kill)
 
 
 _WRITE_PRIVS = {"ALL", "ALL PRIVILEGES", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER",
@@ -163,7 +269,10 @@ def _open_pg(conf, password, host, port, psycopg) -> Session:
         except Exception:
             pass
         raise
-    return Session(conf, raw, f"PostgreSQL {version}", can_write)
+    cancel = getattr(raw, "cancel_safe", None) or getattr(raw, "cancel", None)
+    # после запроса проверяем режим ПО УМОЛЧАНИЮ для сеанса: именно его снял бы set_config(…, false)
+    return Session(conf, raw, f"PostgreSQL {version}", can_write,
+                   ro_check=("SHOW default_transaction_read_only", "on"), canceller=cancel)
 
 
 def _pg_can_write(cur):

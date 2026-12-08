@@ -29,6 +29,7 @@ class ThreadUI:
         self._ask_overwrite = ask_overwrite
         self._lock = threading.Lock()
         self._call = None
+        self.detached = False      # run_bg перестал нас слушать (отмена с abandon) — вопросы задавать некому
 
     # --- интерфейс для fileops (вызывается в рабочем потоке) ---
     def begin(self, title, total):
@@ -46,11 +47,19 @@ class ThreadUI:
         return self.call_gui(lambda: self._ask_overwrite(src, dst, s, d))
 
     def call_gui(self, fn):
-        """Выполнить fn в GUI-потоке (диалог) и дождаться результата."""
+        """Выполнить fn в GUI-потоке (диалог) и дождаться результата.
+        Если GUI уже перестал ждать этот поток — Cancelled сразу: иначе поток повис бы навсегда
+        (например, с открытой транзакцией и заблокированными строками)."""
         ev, box = threading.Event(), {}
         with self._lock:
+            if self.detached:
+                raise Cancelled
             self._call = (fn, ev, box)
-        ev.wait()
+        while not ev.wait(0.1):
+            if self.detached:
+                with self._lock:
+                    self._call = None
+                raise Cancelled
         if "e" in box:
             raise box["e"]
         return box["v"]
@@ -126,6 +135,7 @@ def run_bg(parent, title, fn, delay=0.4, abandon=False, ask_overwrite=None):
             QApplication.processEvents(QEventLoop.AllEvents if dlg is not None
                                        else QEventLoop.ExcludeUserInputEvents)
     finally:
+        ui.detached = True                   # вопросов из этого потока больше никто не услышит
         busy -= 1
         QApplication.restoreOverrideCursor()
         if dlg is not None:
