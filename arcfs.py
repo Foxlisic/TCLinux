@@ -173,11 +173,12 @@ class ArchiveFS(FS):
                 return
             if old is not None:
                 self.skipped["dup"] += 1                 # повтор имени: как tar — последний побеждает
+            else:
+                self.count += 1                          # замена не добавляет файл
             size = getattr(e, "size", 0)
             size = size if isinstance(size, int) and size >= 0 else 0
             node.children[last] = _Node(False, size=size, mtime=mtime,
                                         mode=safe_mode(getattr(e, "mode", 0), False), entry=e)
-            self.count += 1
 
     def skipped_text(self) -> str:
         s = self.skipped

@@ -62,6 +62,7 @@ a = ArchiveFS(fake, LOCAL, "/tmp/t.tar", "tar").build_index()
 assert sorted(e.name for e in a.listdir("/")) == ["abs", "broken", "dir", "dup.txt", "liar", "x"]
 assert [e.name for e in a.listdir("/x")] == ["y"]
 assert a.skipped == {"name": 1, "other": 1, "dup": 2}, a.skipped
+assert a.count == 6, a.count                                          # замена дубликата — не новый файл
 e = a.stat("/dir/a.txt")
 assert e.mode == stat.S_IFREG | 0o755 and e.size == 5 and e.mtime == 1000
 with a.open_read("/dir/a.txt") as f:

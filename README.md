@@ -134,6 +134,10 @@ SFTP-сервере по ssh) в окне терминала. Одна цель 
 оказаться больше заявленного размера, не больше 200 000 элементов. Вкладки, оставленные в архиве,
 при запуске откроются в каталоге, где он лежит.
 
+Встроенный плагин **Образы TR-DOS** (`trdarc`): `.trd` и `.scl` — дискеты ZX Spectrum как папки:
+`boot.B`, `game.C`… (точная длина по типу файла, автостарт BASIC в файл не входит; одинаковые имена —
+`game~2.C`, ни один файл не теряется). Написан локальной моделью по заданию `TRD.md`.
+
 Свои плагины — в `~/.local/share/tclinux/plugins/<id>/`, включаются в «Плагины → Управление
 плагинами…» (по умолчанию выключены: плагин — код с твоими правами). Как писать — `PLUGIN.md`
 (на английском, годится как задание для локальной модели).
@@ -337,7 +341,7 @@ SELECT created_at, author, db_user, table_name, action, status FROM tclinux_ddl_
 - `theme.py` — темы: светлая/тёмная, цвета панелей и подложек (`theme.C`); `menukeys.py` — меню
   с клавиатуры в любой раскладке (тест `tests/test_menukeys.py`).
 - `plugin_api.py` — публичный API плагинов (версия 2), `plugins.py` — загрузка и меню, `plugins/` — встроенные
-  `make` и `archives` (тесты `tests/test_plugins.py`, `tests/test_archives.py`); правила — `PLUGIN.md`.
+  `make`, `archives`, `trdarc` (тесты `tests/test_plugins.py`, `tests/test_archives.py`, `tests/test_trdos.py`); правила — `PLUGIN.md`.
 - `arcfs.py` — архив как каталог «только чтение» поверх читателя из плагина; `errors.py` — общие исключения.
 - `version.py` — версия; история — `CHANGELOG.md`; зависимости — `requirements.txt`; RPM — `packaging/`.
 - `sqlguard.py` — проверка SQL консоли (тест `tests/test_sqlguard.py`); `db_viewer.py` — окно F3 по таблице.

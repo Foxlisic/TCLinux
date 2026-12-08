@@ -24,8 +24,6 @@ MAX_ENTRIES = CATALOG_BYTES // ENTRY_SIZE          # 128
 INFO_OFFSET = 8 * SECTOR                          # сектор 8 дорожки 0 = 0x800
 INFO_ID_OFFSET = 0xE7                                    # TR-DOS id, всегда 0x10
 INFO_ID_VALUE = 0x10
-INFO_TYPE = 0xE3                                  # тип диска (0x16/0x17/0x18/0x19)
-INFO_LABEL = 0xF5                                 # метка диска, 8 байт
 MIN_SIZE = INFO_OFFSET + SECTOR                   # 0x900: каталог + сектор информации
 MAX_SIZE = 2 * 1024 * 1024                        # образ не бывает больше
 
@@ -59,30 +57,6 @@ def name_from_bytes(raw: bytes) -> str:
     out = "".join(_char(b) for b in raw.rstrip(b" "))
     out = out.replace("/", "_").replace("\\", "_")
     return out or "_"
-
-
-def _type_char(b: int) -> str:
-    return _char(b)
-
-
-def disk_info(reader) -> dict:
-    """Сектор информации диска (дорожка 0, сектор 8): id, тип, метка, свободные сектора.
-
-    Нужен только чтобы объяснить пользователю, что за образ; на чтение файлов не влияет.
-    """
-    with open(reader.path, "rb") as f:
-        f.seek(INFO_OFFSET)
-        info = f.read(SECTOR)
-    return {
-        "id": info[INFO_ID_OFFSET],
-        "type": info[INFO_TYPE],
-        "label": name_from_bytes(info[INFO_LABEL:INFO_LABEL + 8]),
-        "free_sectors": int.from_bytes(info[0xE5:0xE7], "little"),
-        "first_free_sector": info[0xE1],
-        "first_free_track": info[0xE2],
-        "files": info[0xE4],
-        "deleted": info[0xF4],
-    }
 
 
 def data_length(typ: int, p1: int, p2: int, sectors: int) -> int:
@@ -142,7 +116,9 @@ class SectionReader(io.RawIOBase):
         return self._pos - self._start
 
     def close(self):
-        self._f.close()
+        if not self.closed:
+            self._f.close()
+        super().close()
 
 
 class _Entry:
@@ -156,22 +132,25 @@ class _Entry:
 
     @property
     def display(self) -> str:
-        return f"{self.name}.{_type_char(self.type)}"
+        return f"{self.name}.{_char(self.type)}"
 
 
 def _deduplicate(entries: list[_Entry]) -> list[_Entry]:
     """Дубликаты в каталоге TR-DOS — норма. Первый остаётся как есть, дальше name~2.T, name~3.T…
-    Ни один файл не выбрасываем."""
-    seen: dict[str, int] = {}
-    out: list[_Entry] = []
+    Ни один файл не выбрасываем: номер подбираем, пока имя не свободно — на диске может уже лежать
+    настоящий «game~2.C», и тогда дубликат «game.C» станет «game~3.C»."""
+    used = {e.display for e in entries}               # все «родные» имена каталога — заняты заранее
+    first: set[str] = set()
     for e in entries:
-        base = e.display
-        n = seen.get(base, 0) + 1
-        seen[base] = n
-        if n > 1:
-            e.name = f"{e.name}~{n}"
-        out.append(e)
-    return out
+        if e.display not in first:
+            first.add(e.display)
+            continue
+        base, n = e.name, 2
+        while f"{base}~{n}.{_char(e.type)}" in used:
+            n += 1
+        e.name = f"{base}~{n}"
+        used.add(e.display)
+    return entries
 
 
 def _read_catalog(data: bytes, file_size: int) -> list[_Entry]:
@@ -219,15 +198,6 @@ class TrdReader:
                 raise ValueError("это не образ диска TR-DOS (.trd)")
         self.size = size
 
-    def disk_info(self) -> dict:
-        """Служебные сведения о диске (для сообщений): тип, метка, свободные сектора."""
-        with open(self.path, "rb") as f:
-            f.seek(INFO_OFFSET)
-            info = f.read(SECTOR)
-        label = "".join(_char(b) for b in info[INFO_LABEL:INFO_LABEL + 8]).rstrip()
-        free = struct.unpack_from("<H", info, 0xE5)[0]
-        return {"type": info[INFO_TYPE], "label": label, "free_sectors": free}
-
     def entries(self):
         with open(self.path, "rb") as f:
             catalog = f.read(CATALOG_BYTES)
@@ -244,8 +214,8 @@ class TrdReader:
 
     def open(self, entry):
         """Заново открытый поток только с данными элемента (entry.key = смещение, длина)."""
-        start, size = entry.key if entry.key else (0, 0)
-        return SectionReader(self.path, int(start), int(size))
+        start, size = entry.key
+        return SectionReader(self.path, start, size)
 
     def close(self):
         pass
@@ -255,7 +225,8 @@ class TrdReader:
 
 class SclReader:
     """SCL — компактный контейнер TR-DOS: подпись 'SINCLAIR', заголовки файлов, затем их данные
-    подряд. Имена и длины — как в .trd. Неверная контрольная сумма не фатальна: файл открываем."""
+    подряд. Имена и длины — как в .trd. Контрольную сумму не проверяем: у многих SCL «из жизни» она
+    неверная, а на чтение файлов не влияет."""
 
     def __init__(self, path: str):
         self.path = path
@@ -270,8 +241,7 @@ class SclReader:
         if head[:8] != SCL_MAGIC:
             raise ValueError("это не образ TR-DOS (.scl)")
         count = head[8]
-        # пустого контейнера не бывает: 0 файлов — не образ; заголовков должно хватать
-        if not 1 <= count <= SCL_MAX_FILES or len(head) < SCL_HEADER + SCL_ENTRY:
+        if count > SCL_MAX_FILES:                 # 0 файлов — законный пустой диск
             raise ValueError("это не образ TR-DOS (.scl)")
         headers_end = SCL_HEADER + count * SCL_ENTRY
         if size < headers_end + 4:                # не хватает места даже под заголовки
@@ -285,13 +255,6 @@ class SclReader:
             raise ValueError("образ TR-DOS (.scl) оборван")
         self.size = size
         self.count = count
-        self.checksum_ok = self._check(size)
-
-    def _check(self, size: int) -> bool:
-        with open(self.path, "rb") as f:
-            body = f.read(size - 4)
-            stored = struct.unpack("<I", f.read(4))[0]
-        return (sum(body) & 0xFFFFFFFF) == stored
 
     def entries(self):
         headers_end = SCL_HEADER + self.count * SCL_ENTRY
@@ -322,8 +285,8 @@ class SclReader:
                                key=(item.start, item.length))
 
     def open(self, entry):
-        start, size = entry.key if entry.key else (0, 0)
-        return SectionReader(self.path, int(start), int(size))
+        start, size = entry.key
+        return SectionReader(self.path, start, size)
 
     def close(self):
         pass
