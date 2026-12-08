@@ -38,6 +38,20 @@ sudo apt install python3-pyside6.qtwidgets python3-pygments python3-paramiko \
 `pip install --user …` в свежих Debian/Ubuntu запрещён (PEP 668: «externally-managed-environment») —
 поэтому venv. Можно ставить и выборочно: `pip install PySide6 paramiko`. Чего не хватает, видно сразу: без драйвера подключение к БД скажет, какой пакет поставить.
 
+**Вариант 3 — RPM для Fedora** (и RHEL/Alma/Rocky с EPEL). Собрать:
+
+```bash
+packaging/build-rpm.sh            # на Fedora; нужен: sudo dnf install rpm-build
+packaging/build-rpm.sh --podman   # на любом Linux — в контейнере Fedora (podman или docker)
+```
+
+Пакет появится в `dist/`, ставится так: `sudo dnf install ./dist/tclinux-*.noarch.rpm` — dnf сам
+подтянет PySide6, pygments, paramiko, keyring; драйверы БД — по желанию:
+`sudo dnf install python3-PyMySQL python3-psycopg3`. Программа ляжет в `/usr/share/tclinux`,
+команда — `tclinux`, ярлык — в меню. Файловым менеджером по умолчанию:
+`xdg-mime default tclinux.desktop inode/directory`. Удалить: `sudo dnf remove tclinux`.
+Версия пакета берётся из `version.py`; при сборке гоняются тесты.
+
 ## Запуск
 
 ```bash
@@ -272,7 +286,7 @@ SELECT created_at, author, db_user, table_name, action, status FROM tclinux_ddl_
   `db_struct.py` — окна изменения структуры.
 - `ddllog.py` — журнал `tclinux_ddl_log` и запись в Laravel `migrations` (тест `tests/test_ddllog.py`);
   `laravel.py` — генератор миграций (тест `tests/test_laravel.py`, нужен `php` для `php -l`).
-- `version.py` — версия; история — `CHANGELOG.md`; зависимости — `requirements.txt`.
+- `version.py` — версия; история — `CHANGELOG.md`; зависимости — `requirements.txt`; RPM — `packaging/`.
 - `sqlguard.py` — проверка SQL консоли (тест `tests/test_sqlguard.py`); `db_viewer.py` — окно F3 по таблице.
 - `dbfs.py` — база как «файловая система» для панели, без методов записи (тест `tests/test_dbfs.py`).
 - `dbconf.py`, `dbdrv.py`, `tunnel.py` — подключения к БД, сеанс «только чтение», SSH-туннель (без Qt, тест `tests/test_db.py`).
