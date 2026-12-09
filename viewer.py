@@ -6,20 +6,26 @@
 """
 import mmap
 import os
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 import stat
 import tempfile
 
-from PySide6.QtCore import QEvent, QMarginsF, Qt, QUrl
+from PySide6.QtCore import QEvent, QMarginsF, QPoint, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase,
                            QGuiApplication, QKeySequence, QPageLayout, QPageSize, QPainter, QPalette,
                            QPdfWriter, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
                            QTextFormat, QTextFrameFormat)
-from PySide6.QtWidgets import (QAbstractScrollArea, QFileDialog, QInputDialog, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QStackedWidget, QTextBrowser)
+from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFileDialog, QInputDialog, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QStackedWidget, QTextBrowser, QTextEdit)
 
+import outline
 import syntax
 import theme
+from outline_view import OutlineDock
 from theme import C
+
+_POOL = ThreadPoolExecutor(2, thread_name_prefix="outline")   # разбор структуры — не в окне
 
 TEXT_LIMIT = 8 << 20
 DEFAULT_SIZE = 12                     # Ctrl+0
@@ -263,6 +269,21 @@ class ViewerWindow(QMainWindow):
         self.stack.addWidget(self.code)
         self.stack.addWidget(self.hexv)
         self.setCentralWidget(self.stack)
+        # «Структура» справа: символы кода (плагины, API 7) или заголовки markdown (сами)
+        self.outline = OutlineDock(self)
+        self.outline.setFeatures(QDockWidget.DockWidgetMovable)   # прячется F8, а не крестиком
+        self.addDockWidget(Qt.RightDockWidgetArea, self.outline)
+        self.outline.hide()
+        self.outline.jump.connect(self._outline_jump)
+        self._outline_key = None
+        self._outline_future = None
+        self._outline_poll = QTimer(self, interval=40)
+        self._outline_poll.timeout.connect(self._outline_poll_tick)
+        self._outline_sync = QTimer(self, singleShot=True, interval=80)
+        self._outline_sync.timeout.connect(self._outline_track)
+        for w in (self.text, self.code, self.md):
+            w.verticalScrollBar().valueChanged.connect(lambda _v: self._outline_sync.start())
+            w.cursorPositionChanged.connect(self._outline_sync.start)
 
         self._build_menu()
         self._place()
@@ -345,6 +366,9 @@ class ViewerWindow(QMainWindow):
         m.addSeparator()
         self.a_wrap = self._act(m, "Перенос строк", ["W"], self.toggle_wrap, True)
         self.a_wrap.setChecked(True)
+        h = self.host
+        self.a_outline = self._act(m, "&Структура (символы, заголовки)", ["F8"], self.toggle_outline, True)
+        self.a_outline.setChecked(bool(h.settings.get("viewer_outline", True)) if h else True)
         m.addSeparator()
         self._act(m, "Крупнее", ["Ctrl+=", "Ctrl++"], lambda: self.zoom(1))
         self._act(m, "Мельче", ["Ctrl+-"], lambda: self.zoom(-1))
@@ -371,6 +395,7 @@ class ViewerWindow(QMainWindow):
         cur = self.stack.currentWidget()
         pos = cur.verticalScrollBar().value() if hasattr(cur, "verticalScrollBar") else 0
         self.md_loaded_as = self.code_loaded_as = None
+        self._outline_key = None                  # значки — под новую тему
         self.set_mode(self.mode)
         if hasattr(cur, "verticalScrollBar"):
             cur.verticalScrollBar().setValue(pos)
@@ -397,6 +422,7 @@ class ViewerWindow(QMainWindow):
         self.a_pdf.setEnabled(mode == "md")
         self.stack.currentWidget().setFocus()
         self._status()
+        self._outline_update()
 
     def _load_text(self):
         if self.text_loaded_as == self.encoding:
@@ -601,6 +627,132 @@ class ViewerWindow(QMainWindow):
         elif self.mode == "code":
             self._load_code()
         self._status()
+        self._outline_update()
+
+    # ---------- «Структура» (F8) ----------
+    def toggle_outline(self):
+        on = self.a_outline.isChecked()
+        h = self.host
+        if h:
+            h.settings["viewer_outline"] = on
+            h.save_settings()
+        if on and self._outline_source() is None:
+            self._status("структуры для этого вида нет: код — с плагином «Структура кода», markdown — всегда")
+        self._outline_key = None
+        self._outline_update()
+
+    def _outline_source(self):
+        """Откуда брать структуру сейчас: 'doc' (заголовки в виде markdown), 'md' (заголовки по строкам),
+        список функций плагинов или None."""
+        if self.mode == "hex":
+            return None
+        if self.mode == "md":
+            return "doc"
+        name = os.path.basename(self.source.rstrip("/")) or os.path.basename(self.path)
+        if os.path.splitext(name)[1].lower() in MD_EXT:
+            return "md"
+        get = getattr(self.host, "outline_providers", None)
+        fns = get(name) if get else []
+        return fns or None
+
+    def _outline_update(self):
+        src = self._outline_source()
+        if src is None or not self.a_outline.isChecked():
+            self.outline.hide()
+            self._outline_key = None
+            return
+        key = (self.mode if src == "doc" else "lines", self.encoding)
+        first = not self.outline.isVisible()
+        self.outline.show()
+        if first:
+            self.resizeDocks([self.outline], [max(220, self.width() // 5)], Qt.Horizontal)
+        if key == self._outline_key:
+            self._outline_track()
+            return
+        self._outline_key = key
+        if src == "doc":
+            self.outline.set_symbols(self._md_headings(), "Заголовков нет")
+            self._outline_track()
+        elif src == "md":
+            self.outline.set_symbols(outline.md_outline(self._lines_text()), "Заголовков нет")
+            self._outline_track()
+        else:
+            self.outline.set_symbols([], "Разбираю…")
+            text = self._lines_text()
+            self._outline_future = (key, _POOL.submit(_run_outline, src, self.path, text, text.count("\n") + 1))
+            self._outline_poll.start()
+
+    def _lines_text(self):
+        return syntax.normalize(self.decoded_text())
+
+    def _outline_poll_tick(self):
+        if not self._outline_future:
+            self._outline_poll.stop()
+            return
+        key, fut = self._outline_future
+        if not fut.done():
+            return
+        self._outline_poll.stop()
+        self._outline_future = None
+        if key != self._outline_key:
+            return                                # пока считали, сменили кодировку / вид
+        tree, note = fut.result()
+        self.outline.set_symbols(tree, note)
+        self._outline_track()
+
+    def _md_headings(self):
+        flat, b = [], self.md.document().begin()
+        while b.isValid():
+            lvl = b.blockFormat().headingLevel()
+            if lvl and b.text().strip():
+                flat.append((lvl, {"name": " ".join(b.text().split())[:outline.NAME_MAX], "kind": "heading",
+                                   "line": b.blockNumber() + 1, "end": None, "detail": "", "pos": b.position()}))
+            b = b.next()
+        return outline.nest(flat)
+
+    def _outline_view(self):
+        return {"text": self.text, "code": self.code, "md": self.md}.get(self.mode)
+
+    def _outline_jump(self, sym, focus_text):
+        w = self._outline_view()
+        if w is None:
+            return
+        if self.mode == "md":
+            block = self.md.document().findBlock(sym.get("pos", 0))
+            cur = QTextCursor(block)
+            self.md.setTextCursor(cur)
+            top = self.md.document().documentLayout().blockBoundingRect(block).top()
+            self.md.verticalScrollBar().setValue(int(top))
+        else:
+            block = w.document().findBlockByNumber(sym["line"] - 1)
+            if not block.isValid():
+                return
+            w.setTextCursor(QTextCursor(block))
+            w.centerCursor()
+            sel = QTextEdit.ExtraSelection()
+            col = QColor(w.palette().highlight().color())
+            col.setAlpha(60)
+            sel.format.setBackground(col)
+            sel.format.setProperty(QTextFormat.FullWidthSelection, True)
+            sel.cursor = QTextCursor(block)
+            w.setExtraSelections([sel])
+        self._status(f"{sym['name']} — строка {sym['line']}" if self.mode != "md" else sym["name"])
+        if focus_text:
+            w.setFocus()
+
+    def _outline_track(self):
+        """Подсветить в дереве символ, где сейчас курсор (а если он за экраном — верх экрана)."""
+        if not self.outline.isVisible() or not self.outline.symbols:
+            return
+        w = self._outline_view()
+        if w is None:
+            return
+        cur_rect = w.cursorRect()
+        if w.viewport().rect().intersects(cur_rect):
+            line = w.textCursor().blockNumber() + 1
+        else:
+            line = w.cursorForPosition(QPoint(2, 2)).blockNumber() + 1
+        self.outline.mark_line(line)
 
     def toggle_wrap(self):
         mode = QPlainTextEdit.WidgetWidth if self.a_wrap.isChecked() else QPlainTextEdit.NoWrap
@@ -666,6 +818,8 @@ class ViewerWindow(QMainWindow):
         return True
 
     def closeEvent(self, e):
+        self._outline_poll.stop()
+        self._outline_future = None
         self.hexv.data = b""                 # отцепить view до закрытия mmap
         self.hexv.size = 0
         if isinstance(self.map, mmap.mmap):
@@ -718,3 +872,18 @@ def _umask():
     m = os.umask(0)
     os.umask(m)
     return m
+
+
+def _run_outline(fns, path, text, max_line):
+    """В фоне: первый плагин, который ответил не None. -> (дерево, подпись для пустого дерева)."""
+    note = "Символов нет"
+    for fn in fns:
+        try:
+            tree = fn(path, text)
+        except Exception as e:                    # noqa: BLE001 — сломанный плагин не роняет просмотр
+            traceback.print_exc()
+            note = f"Ошибка плагина: {type(e).__name__}: {e}"
+            continue
+        if tree is not None:
+            return outline.clean(tree, max_line), "Символов нет"
+    return [], note

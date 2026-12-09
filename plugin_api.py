@@ -14,7 +14,8 @@ API history: 1 — commands, Context. 2 — archives as folders (api.archive), �
 a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True). 4 — commands
 in an own top-level menu (menu=), in the right-click menu (context=, visible=), status colors in
 ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=). 6 — items in the «Файл» menu of the
-viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (api.settings).
+viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (api.settings). 7 — the
+«Структура» panel of the viewer: symbols of a file (api.viewer_outline).
 Plugins written for older versions still load.
 """
 import posixpath
@@ -23,7 +24,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 6
+API_VERSION = 7
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -36,8 +37,14 @@ RESERVED_KEYS = {
 # [API 6] keys of the viewer F3 — a viewer_command cannot take them
 VIEWER_KEYS = {
     "Esc", "F10", "1", "2", "3", "W", "Ctrl+=", "Ctrl++", "Ctrl+-", "Ctrl+0", "Ctrl+1", "Ctrl+2", "Ctrl+3",
-    "Ctrl+4", "Ctrl+5", "F7", "Ctrl+F", "F3", "Shift+F3", "Ctrl+S",
+    "Ctrl+4", "Ctrl+5", "F7", "Ctrl+F", "F3", "Shift+F3", "Ctrl+S", "F8",
 }
+# [API 7] kinds of symbols for viewer_outline (an unknown kind is shown as "other")
+OUTLINE_KINDS = (
+    "namespace", "module", "package", "class", "interface", "trait", "enum", "struct", "union",
+    "function", "method", "prototype", "property", "constant", "macro", "typedef", "variable",
+    "task", "instance", "heading", "other",
+)
 READ_LIMIT = 4 << 20                      # read_text: not more than 4 MB
 
 
@@ -148,6 +155,7 @@ class PluginAPI:
         self.open_hooks: list[OpenHook] = []
         self.status_providers: list[StatusProvider] = []
         self.viewer_commands: list[ViewerCommand] = []
+        self.outlines: list = []                    # [(suffixes, fn)]
         self.settings_fn = None
         self._store = store
 
@@ -242,6 +250,24 @@ class PluginAPI:
         self.viewer_commands.append(ViewerCommand(self.plugin_id, id, title, run,
                                                   _suffixes(suffixes, "viewer_command") if suffixes else None,
                                                   key))
+
+    def viewer_outline(self, fn, suffixes):
+        """[API 7] Symbols of a file for the «Структура» panel of the viewer (F3; F8 — show/hide).
+
+        fn(path: str, text: str) -> list[dict] | None
+            path — local file shown (read it only if you must: text is already decoded)
+            text — its text (viewer's encoding, line ends — "\n"; first 8 MB)
+            Return a tree: [{"name": "Foo", "kind": "class", "line": 3, "end": 40, "detail": "extends Bar",
+                             "children": [{"name": "bar", "kind": "method", "line": 5, ...}]}]
+            line — 1-based; end, detail, children — optional; kind — one of OUTLINE_KINDS.
+            None — "can't parse this one": the next plugin for the suffix is asked.
+        Called in a WORKER THREAD: no Qt, no ctx, no dialogs; pure function of path and text.
+        Run external programs with a list of arguments and a timeout. Exceptions are caught and shown.
+        suffixes — required ([".py", ".php"]).
+        """
+        if not callable(fn):
+            raise TypeError("fn must be callable")
+        self.outlines.append((_suffixes(suffixes, "viewer_outline"), fn))
 
     def settings(self, run):
         """[API 6] The plugin has its own settings window: run(ctx: SettingsContext) -> None.

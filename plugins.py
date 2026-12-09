@@ -43,6 +43,7 @@ class Plugin:
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
         self.archives, self.open_hooks, self.status_providers = [], [], []
         self.viewer_commands, self.settings_fn = [], None
+        self.outlines = []
 
     @property
     def name(self):
@@ -255,6 +256,7 @@ class PluginManager:
             p.archives, p.open_hooks = api.archives, api.open_hooks
             p.status_providers = api.status_providers
             p.viewer_commands, p.settings_fn = api.viewer_commands, api.settings_fn
+            p.outlines = api.outlines
             for vc in p.viewer_commands:
                 if vc.key and (QKeySequence(vc.key).isEmpty() or QKeySequence(vc.key).toString() in VIEWER_KEYS):
                     p.error = f"клавиша {vc.key} занята просмотрщиком — «{vc.title}» без клавиши"
@@ -479,6 +481,14 @@ class PluginManager:
                 a.triggered.connect(lambda _=False, vc=vc: self.run_viewer(vc, viewer))
                 menu.addAction(a)
 
+    def outline_providers(self, name):
+        """[API 7] Функции структуры для файла name — включённые плагины, по суффиксу."""
+        out = []
+        for p in self.plugins:
+            if p.loaded and self.enabled(p):
+                out += [fn for suffixes, fn in p.outlines if match_suffix(name, suffixes)]
+        return out
+
     def run_viewer(self, vc, viewer):
         title = vc.title.replace("&", "")
         try:
@@ -522,6 +532,8 @@ class PluginManager:
             fmts = [f.title for f in p.archives] + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks]
             if fmts:
                 text += "\n    " + "; ".join(fmts)
+            if p.outlines:
+                text += "\n    Структура: " + " ".join(sorted({x for suf, _ in p.outlines for x in suf}))
             if p.viewer_commands:
                 text += "\n    F3: " + "; ".join(vc.title.replace("&", "") for vc in p.viewer_commands)
             if p.commands:

@@ -1458,6 +1458,10 @@ class MainWindow(QMainWindow):
     def panel_font(self) -> QFont:
         return QFont(self.settings["panel_font"], self.settings["panel_font_size"])
 
+    def outline_providers(self, name):
+        """Плагины структуры (API 7) для файла name — просмотрщик спросит их в фоне."""
+        return self.plugins.outline_providers(name)
+
     def viewer_menu(self, viewer, menu):
         """Пункты плагинов (API 6) в меню «Файл» просмотрщика."""
         self.plugins.viewer_menu(viewer, menu)

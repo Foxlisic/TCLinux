@@ -27,6 +27,8 @@ Suggests:       texlive-xetex
 Suggests:       weasyprint
 Suggests:       python3dist(markdown)
 Recommends:     glib2
+# «Структура» в F3: точный разбор кода; нет — разбор по токенам Pygments (установку не блокирует)
+Recommends:     ctags
 
 %description
 TCLinux: two-panel file manager (PySide6/Qt6). Local files and SFTP in the same

@@ -1,0 +1,8 @@
+{
+  "id": "outline",
+  "name": "Структура кода",
+  "version": "1.0.0",
+  "api": 7,
+  "description": "Дерево символов справа в просмотре F3 (F8): Python — через ast, остальное — universal-ctags, нет его — разбор по токенам Pygments. Python, PHP, JS/TS, C/C++, Verilog/SystemVerilog",
+  "author": "TCLinux"
+}

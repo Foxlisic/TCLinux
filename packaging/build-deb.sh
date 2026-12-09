@@ -26,10 +26,10 @@ done
 if [[ $PIP == 1 ]]; then
     REV="$REV+pip"
     DEPENDS="python3 (>= 3.10)"
-    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, libglib2.0-bin"
+    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, libglib2.0-bin, universal-ctags"
 else
     DEPENDS="python3 (>= 3.10), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets"
-    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, qt6-svg-plugins, libglib2.0-bin"
+    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, qt6-svg-plugins, libglib2.0-bin, universal-ctags"
 fi
 OUT="$ROOT/dist"
 command -v dpkg-deb >/dev/null || { echo "Нет dpkg-deb — собирай на Debian/Ubuntu"; exit 1; }

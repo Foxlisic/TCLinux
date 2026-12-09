@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **6**).
+This document is the complete contract for TCLinux plugins (API version **7**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -213,7 +213,7 @@ Adds an item to the **«Файл»** menu of the viewer (F3), after the program'
 `run(ctx: ViewerContext)` is called in the UI thread; slow work goes to `ctx.run_bg`.
 `suffixes` — show the item only for files with these suffixes (`[".md", ".markdown"]`), `None` — for
 every file. `key` — optional key inside the viewer; the viewer's own keys (`plugin_api.VIEWER_KEYS`:
-`Esc F10 1 2 3 W Ctrl+= Ctrl+- Ctrl+0 Ctrl+1…5 F7 Ctrl+F F3 Shift+F3 Ctrl+S`) are refused (the item
+`Esc F10 1 2 3 W Ctrl+= Ctrl+- Ctrl+0 Ctrl+1…5 F7 Ctrl+F F3 Shift+F3 Ctrl+S F8`) are refused (the item
 stays, without a key, and the plugin manager shows a warning).
 
 `ViewerContext` (`plugin_api.ViewerContext`):
@@ -235,6 +235,33 @@ stays, without a key, and the plugin manager shows a warning).
 Write output files safely: into a temporary file in the same directory, then `os.replace` — a failed
 run must not leave a half-written file in place of a good one. Run external programs with a list of
 arguments (never `shell=True`), put `--` before file names, and kill them on «Отмена».
+
+### `api.viewer_outline(fn, suffixes)` — **[API 7]** symbols for the «Структура» panel (F8)
+
+The viewer shows a tree of the file's symbols on the right (click — go to the line, the symbol under
+the cursor is highlighted, filter by name). Markdown headings are built in; for code it asks plugins.
+
+`fn(path: str, text: str) -> list | None` — `path` is the local file shown, `text` its decoded text
+(line ends `\n`, first 8 MB). Return the tree, or `None` for "can't parse this one" (the next plugin
+with the suffix is asked):
+
+```python
+[{"name": "Foo", "kind": "class", "line": 7, "end": 40, "detail": "extends Bar",
+  "children": [{"name": "baz", "kind": "method", "line": 10, "end": 13, "detail": "($a, $b)"}]}]
+```
+
+- `line` — 1-based (required); `end` — last line (optional: without it a symbol ends where the next
+  sibling starts); `detail` — shown in the tooltip; `children` — optional.
+- `kind` — one of `plugin_api.OUTLINE_KINDS`: `namespace module package class interface trait enum
+  struct union function method prototype property constant macro typedef variable task instance
+  heading other` (unknown → `other`; the kind picks the badge and colour).
+- **Called in a worker thread**: no Qt, no `ctx`, no dialogs — a pure function of `path` and `text`.
+  External programs — a list of arguments, a timeout, never `shell=True`.
+- The result is checked: non-dicts, empty names, non-integer or out-of-range lines are dropped;
+  at most 20000 symbols, depth 32. An exception is caught and shown in the panel.
+
+Example — the built-in **Структура кода** (`plugins/outline/`): `pyast.py` (Python, `ast`), `ctags.py`
+(universal-ctags, JSON output, `--options=NONE`), `scan.py` (Pygments tokens + own nesting rules).
 
 ### `api.settings(run)` — **[API 6]** the plugin's settings window
 
