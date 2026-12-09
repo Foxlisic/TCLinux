@@ -6,13 +6,11 @@
 import os
 import shutil
 import subprocess
-import time
 
 GIT = "git"
 STATUS_TIMEOUT = 3          # status вызывается часто (каждый показ каталога)
 READ_TIMEOUT = 15
 WRITE_TIMEOUT = 30
-CACHE_TTL = 1.5             # чтобы не дёргать git на каждую перерисовку панели
 
 # метки — те же имена, что plugin_api.STATUS_TAGS (цвета подбирает программа)
 MODIFIED, ADDED, RENAMED, UNTRACKED, CONFLICT, IGNORED, INSIDE = (
@@ -143,7 +141,9 @@ def git_env() -> dict:
     """Среда git: никаких вопросов про пароль, никаких пуш-хуков редактора и пейджера."""
     env = dict(os.environ)
     env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat",
-                "PAGER": "cat", "LC_ALL": "C", "GIT_EDITOR": "true"})
+                "PAGER": "cat", "LC_ALL": "C", "GIT_EDITOR": "true",
+                # пути — буквально: файл «:(top)» или «:!x» иначе стал бы «магией» git и задел все файлы
+                "GIT_LITERAL_PATHSPECS": "1"})
     return env
 
 
@@ -343,32 +343,15 @@ def header_text(status: Status) -> str:
     return " ".join(out)
 
 
-# ------------------------------------------------------------------ кэш status
-class StatusCache:
-    """Один git status на каталог: provider вызывается на каждый показ панели."""
-
-    def __init__(self, ttl: float = CACHE_TTL):
-        self.ttl = ttl
-        self._data = {}
-
-    def get(self, root: str, now: float | None = None):
-        now = time.monotonic() if now is None else now
-        hit = self._data.get(root)
-        if hit and now - hit[1] < self.ttl:
-            return hit[0]
-        res = run_status(root)
-        status = parse_status(res.stdout) if res is not None and res.returncode == 0 else None
-        self._data[root] = (status, now)
-        return status
-
-    def invalidate(self, root: str = ""):
-        if root:
-            self._data.pop(root, None)
-        else:
-            self._data.clear()
+# ------------------------------------------------------------------ status для панели и команд
+def read_status(root: str):
+    """Свежий Status репозитория или None. Без кэша: panel_status зовут только при перечитывании
+    каталога (F5, Ctrl+R, изменения на диске) — именно тогда и нужен свежий ответ."""
+    res = run_status(root)
+    return parse_status(res.stdout) if res is not None and res.returncode == 0 else None
 
 
-def compute_for(path: str, cache: StatusCache | None = None):
+def compute_for(path: str):
     """Ответ для api.panel_status: PanelStatus для каталога path или None (GIT.md §3).
 
     Вне репозитория — ни одного процесса; внутри репозитория — не больше двух
@@ -378,17 +361,34 @@ def compute_for(path: str, cache: StatusCache | None = None):
     root = find_root(path)
     if root is None or inside_git_dir(root, path):
         return None
-    if cache:
-        status = cache.get(root)
-    else:
-        res = run_status(root)
-        status = parse_status(res.stdout) if res is not None and res.returncode == 0 else None
+    status = read_status(root)
     if status is None:
         return None
     return PanelStatus(panel_marks(status, rel_to_root(root, path)), header_text(status))
 
 
 # ------------------------------------------------------------------ мелочи для команд
+def restorable(status, selected):
+    """Что «Вернуть файлы» реально вернёт для выбранных путей (файлы и папки) и что пропустит.
+
+    Возвращаем из HEAD только изменённые отслеживаемые файлы (в том числе удалённые с диска).
+    Пропускаем: неотслеживаемые (их нечем вернуть), только что добавленные и переименованные
+    (их нет в HEAD — git restore УДАЛИЛ бы их с диска), конфликты (их решают, а не откатывают).
+    -> (вернуть: [путь], пропустить: [(путь, метка)])"""
+    def chosen(path):
+        return any(path == s or path.startswith(s.rstrip("/") + "/") for s in selected)
+
+    take, skip = [], []
+    for e in (status.entries if status else ()):
+        if e.tag == IGNORED or not chosen(e.path.rstrip("/")):
+            continue
+        if e.tag == MODIFIED:
+            take.append(e.path)
+        else:
+            skip.append((e.path, e.tag))
+    return take, skip
+
+
 def hooks_present(root: str) -> bool:
     """Есть ли в репозитории хуки, которые git выполнит (GIT.md §2): исполняемый файл в
     .git/hooks (не .sample) или core.hooksPath в local config."""

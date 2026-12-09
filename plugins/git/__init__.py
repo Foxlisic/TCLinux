@@ -10,13 +10,10 @@ from plugin_api import STATUS_TAGS, PluginError, shell_join
 
 from . import gitcore as gc
 
-_CACHE = gc.StatusCache()          # один git status на каталог (provider зовётся на каждый показ)
-
-
 # ------------------------------------------------------------------ общее для команд
 def _status_of(root):
-    """Разобранный status репозитория (или None): через кэш, чтобы не дёргать git дважды."""
-    return _CACHE.get(root)
+    """Свежий разобранный status репозитория (или None)."""
+    return gc.read_status(root)
 
 
 def _fail(res, what):
@@ -61,8 +58,7 @@ def _cursor(ctx, root):
 
 
 def _changed(ctx, root):
-    """Обновить панель и забыть кэш status после команды, которая что-то изменила."""
-    _CACHE.invalidate(root)
+    """Обновить обе панели после команды, которая что-то изменила (пометки пересчитаются)."""
     ctx.reload(both=True)
 
 
@@ -79,10 +75,9 @@ def cmd_diff(ctx):
                  gc.run_git(root, *base, *(["--"] + sel if sel else []))]
     else:
         parts = [gc.run_git(root, *base, "HEAD", *(["--"] + sel if sel else []))]
-    if parts[0] is None:
-        _fail(None, "git diff")
-    if any(p.returncode for p in parts):
-        _fail(parts[0] if parts[0].returncode else parts[-1], "git diff")
+    for p in parts:
+        if p is None or p.returncode:
+            _fail(p, "git diff")
     text = "\n".join(gc.decode(p.stdout) for p in parts).strip()
     if not text:
         ctx.status("Изменений нет")
@@ -144,27 +139,36 @@ def cmd_restore(ctx):
         ctx.status("Ничего не выбрано")
         return
     st = _status_of(root)
-    untracked = [e.path for e in (st.entries if st else ()) if e.tag == gc.UNTRACKED]
-
-    def outside(rel):                                 # untracked файл или папка с ними
-        return any(rel == u or rel.startswith(u + "/") or u.startswith(rel + "/") for u in untracked)
-
-    targets = [r for r in sel if not outside(r)]
-    skipped = [r for r in sel if outside(r)]
-    if not targets:
-        ctx.status("Нечего возвращать: эти файлы не отслеживаются git")
+    if st is None:
+        ctx.status("Не удалось прочитать состояние репозитория")
         return
-    text = "Изменения в этих файлах будут потеряны:\n" + "\n".join(targets)
-    if skipped:
-        text += "\n\nФайлы, которые git не отслеживает, не трогаем (их нечем вернуть): " + ", ".join(skipped)
+    take, skip = gc.restorable(st, sel)
+    why = {gc.UNTRACKED: "не отслеживается — нечем вернуть", gc.ADDED: "новый, ещё не в коммите — "
+           "вернуть значило бы удалить", gc.RENAMED: "переименован — вернуть значило бы удалить",
+           gc.CONFLICT: "конфликт — его решают, а не откатывают"}
+    skipped = "\n".join(f"  {p}  ({why.get(t, t)})" for p, t in skip[:10])
+    if len(skip) > 10:
+        skipped += f"\n  … и ещё {len(skip) - 10}"
+    if not take:
+        if skip:
+            ctx.info("Вернуть нечего. Не трогаем:\n" + skipped)
+        else:
+            ctx.status("В выбранном нет изменений")
+        return
+    text = f"Изменения в этих файлах ({len(take)}) будут потеряны — вернётся версия из последнего коммита:\n"
+    text += "\n".join(f"  {p}" for p in take[:25])
+    if len(take) > 25:
+        text += f"\n  … и ещё {len(take) - 25}"
+    if skip:
+        text += "\n\nНе трогаем:\n" + skipped
     if not ctx.ask(text):
         return
-    res = gc.run_git(root, "restore", "--worktree", "--source=HEAD", "--", *targets,
+    res = gc.run_git(root, "restore", "--worktree", "--source=HEAD", "--", *take,
                      readonly=False, timeout=gc.WRITE_TIMEOUT)
     if res is None or res.returncode:
         _fail(res, "git restore")
     _changed(ctx, root)
-    ctx.status(f"Вернуто содержимое HEAD: {len(targets)}")
+    ctx.status(f"Возвращено из последнего коммита: {len(take)}")
 
 
 def cmd_branch(ctx):
@@ -212,15 +216,19 @@ def cmd_log(ctx):
 def cmd_pull(ctx):
     if not _remote_ok(ctx):
         return
-    ctx.run_in_terminal(shell_join(["git", "pull", "--ff-only"]))
+    ctx.run_in_terminal(shell_join(["git", *_SAFE, "pull", "--ff-only"]))
     ctx.status("Запущено: git pull --ff-only")
 
 
 def cmd_push(ctx):
     if not _remote_ok(ctx):
         return
-    ctx.run_in_terminal(shell_join(["git", "push"]))
+    ctx.run_in_terminal(shell_join(["git", *_SAFE, "push"]))
     ctx.status("Запущено: git push")
+
+
+# pull/push идут в терминале (пароли, ключи), но fsmonitor из чужого .git/config — всё равно нет
+_SAFE = ("-c", "core.fsmonitor=false")
 
 
 def _remote_ok(ctx):
@@ -328,15 +336,33 @@ def _mnemonic_delegate(lst):
 
 
 def _choose_dialog(ctx, title, titles, last):
-    """Небольшой выбор команд: Enter — выполнить выбранную, Esc — закрыть (GIT.md §4)."""
+    """Небольшой выбор команд: стрелки + Enter или подчёркнутая буква — выполнить, Esc — закрыть."""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QVBoxLayout
 
+    letters = {}
+    for t in titles:
+        pos = _mnemonic_pos(t)
+        if pos is not None:
+            letters.setdefault(_plain(t)[pos].lower(), t)
+
     dlg = QDialog(ctx.window)
+
+    class Commands(QListWidget):
+        def keyPressEvent(self, ev):
+            hit = letters.get(ev.text().lower()) if ev.text() else None
+            if hit and not ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
+                for i in range(self.count()):
+                    if self.item(i).data(Qt.UserRole) == hit:
+                        self.setCurrentRow(i)
+                dlg.accept()
+                return
+            super().keyPressEvent(ev)
+
     dlg.setWindowTitle(title)
     dlg.resize(320, 300)
     lay = QVBoxLayout(dlg)
-    lst = QListWidget()
+    lst = Commands()
     lst.setItemDelegate(_mnemonic_delegate(lst))
     row = 0
     for i, t in enumerate(titles):
@@ -347,20 +373,17 @@ def _choose_dialog(ctx, title, titles, last):
             row = i
     lst.setCurrentRow(row)
     lst.itemActivated.connect(lambda _item: dlg.accept())
-    chosen = {"t": None}
-    chosen["t"] = lst.currentItem().data(Qt.UserRole) if lst.currentItem() else None
     bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     bb.button(QDialogButtonBox.Ok).setText("Выполнить")
     bb.button(QDialogButtonBox.Ok).setDefault(True)
-    bb.accepted.connect(lambda: chosen.__setitem__(
-        "t", lst.currentItem().data(Qt.UserRole) if lst.currentItem() else None))
+    bb.accepted.connect(dlg.accept)
     bb.rejected.connect(dlg.reject)
     lay.addWidget(lst)
     lay.addWidget(bb)
     if dlg.exec() != QDialog.Accepted:
         return None
-    item = lst.currentItem()
-    return chosen["t"] or (item.data(Qt.UserRole) if item else None)
+    item = lst.currentItem()                      # что выбрано В МОМЕНТ закрытия, а не при открытии
+    return item.data(Qt.UserRole) if item else None
 
 
 def _commit_dialog(ctx, st, hook_note):
@@ -450,7 +473,7 @@ _COMMANDS = [
     ("add", "&Добавить в индекс", cmd_add),
     ("commit", "&Коммит…", cmd_commit),
     ("restore", "&Вернуть файлы…", cmd_restore),
-    ("branch", "&Ветка…", cmd_branch),
+    ("branch", "В&етка…", cmd_branch),
     ("log", "&Журнал", cmd_log),
     ("pull", "&Получить (pull)", cmd_pull),
     ("push", "&Отправить (push)", cmd_push),
@@ -459,7 +482,7 @@ _COMMANDS = [
 
 def _panel_status(path):
     """Ответ для api.panel_status: None вне репозитория (GIT.md §3)."""
-    return gc.compute_for(path, _CACHE)
+    return gc.compute_for(path)
 
 
 def register(api):

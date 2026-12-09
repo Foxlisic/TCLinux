@@ -58,6 +58,9 @@ with environment (copy of `os.environ` plus):
 ```
 GIT_OPTIONAL_LOCKS=0  GIT_TERMINAL_PROMPT=0  GIT_PAGER=cat  PAGER=cat  LC_ALL=C
 GIT_EDITOR=true                               # never open an editor
+GIT_LITERAL_PATHSPECS=1                       # paths are literal: a file named ":(top)" or ":!x"
+                                              # must not mean "the whole repository" (verified:
+                                              # without it `git add -- ':(top)'` stages everything)
 ```
 
 and `timeout=` (status: 3 s; other read commands: 15 s; commit/add/switch/restore: 30 s).
@@ -85,7 +88,8 @@ dialog shows a note «будут выполнены хуки репозитор�
 any executable non-`.sample` file (or `core.hooksPath` is set in local config).
 
 **Paths from the panel** passed to git always go after `--` (`git add -- <paths>`): a file named
-`--exec=…` must not become an option. Paths are given relative to the repository root.
+`--exec=…` must not become an option. `--` does **not** stop pathspec magic (`:(top)`, `:!`,
+`:(glob)`) — that is what `GIT_LITERAL_PATHSPECS=1` is for. Paths are relative to the repository root.
 
 ## 3. Marks: `api.panel_status(compute)`
 
@@ -149,16 +153,20 @@ return — except **pull/push**, which also work on SFTP panels (they run in a t
 server). Not in a repository → `ctx.status("Здесь нет git-репозитория")`.
 
 `F12` → dialog «Git — <branch>» with a list of the commands below, each with an underlined letter
-(`&`), Enter runs the selected one, Esc closes. Remember the last chosen command
-(`ctx.get/ctx.set`) and select it next time.
+(`&`, all letters different), Enter runs the command selected **at that moment**, pressing a letter
+runs its command at once, Esc closes. Remember the last chosen command (`ctx.get/ctx.set`) and
+select it next time.
+
+**No status cache**: `panel_status` is called only when a directory is (re)read — exactly when a
+fresh answer is needed. A cache makes marks stale after F5 or an external edit.
 
 | Command (menu text) | What it does |
 |---|---|
 | `&Изменения (diff)` | `diff --no-ext-diff --no-textconv HEAD -- <selected paths>` (nothing selected / cursor on `..` → whole repo). Empty output → status «Изменений нет». Otherwise `ctx.view_text("git diff — …", output, "diff")`. In an initial repository (no HEAD) use `diff --cached` + `diff` instead of `HEAD`. |
 | `&Добавить в индекс` | `add -- <selected paths>`; `ctx.reload(both=True)`; status «Добавлено: N». |
 | `&Коммит…` | dialog: multi-line message (QPlainTextEdit), checkbox «Сначала добавить все изменения (-a)», list of what will be committed (from status: staged files, or all tracked changes when -a is checked), hooks note (section 2), buttons «Коммит» (default) / «Отмена». Empty message → not allowed (button disabled). Runs `commit [-a] -F -` with the message on **stdin** (so any characters are safe and no editor opens). Error → show git's stderr. Success → `ctx.reload(both=True)`, status with the new short hash. |
-| `&Вернуть файлы…` | **destructive**: `restore --worktree --source=HEAD -- <selected paths>` after `ctx.ask` listing the files («Изменения в этих файлах будут потеряны: …»). Untracked files are skipped and named in the message (restore cannot bring them back, and we never delete them). |
-| `&Ветка…` | dialog with local branches (`branch --format=%(refname:short)`), current one selected; Enter → `switch <branch>`; git's error (uncommitted changes in the way) shown as is. |
+| `&Вернуть файлы…` | **destructive**. From a fresh status take only entries with tag `modified` that are the selected paths or inside selected folders, and run `restore --worktree --source=HEAD -- <those exact files>` after `ctx.ask` that lists **every file** that will lose its changes (a selected folder is expanded to its files). Skip and name in the message: untracked (nothing to restore), **added and renamed** (they are not in HEAD — `restore --source=HEAD` would DELETE them from disk; verified), conflicts. Nothing to restore → explain, do nothing. |
+| `В&етка…` | dialog with local branches (`branch --format=%(refname:short)`), current one selected; Enter → `switch <branch>`; git's error (uncommitted changes in the way) shown as is. |
 | `&Журнал` | `log --no-ext-diff --no-textconv --date=short --format=%h %ad %an  %s -n 300 -- <path under cursor or nothing>` → `ctx.view_text("git log — …", output)`. |
 | `&Получить (pull)` | `ctx.run_in_terminal(shell_join(["git", "pull", "--ff-only"]))` — the terminal handles passwords/keys; works on SFTP panels too. |
 | `&Отправить (push)` | `ctx.run_in_terminal(shell_join(["git", "push"]))` — same. |
