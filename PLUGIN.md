@@ -254,7 +254,7 @@ with the suffix is asked):
   sibling starts); `detail` — shown in the tooltip; `children` — optional.
 - `kind` — one of `plugin_api.OUTLINE_KINDS`: `namespace module package class interface trait enum
   struct union function method prototype property constant macro typedef variable task instance
-  heading other` (unknown → `other`; the kind picks the badge and colour).
+  label heading other` (unknown → `other`; the kind picks the badge and colour).
 - **Called in a worker thread**: no Qt, no `ctx`, no dialogs — a pure function of `path` and `text`.
   External programs — a list of arguments, a timeout, never `shell=True`.
 - The result is checked: non-dicts, empty names, non-integer or out-of-range lines are dropped;

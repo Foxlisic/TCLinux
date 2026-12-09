@@ -29,6 +29,9 @@ def lexer_for(path: str, sample: str):
     """Лексер по имени файла; для файлов без расширения со shebang — по содержимому."""
     if not AVAILABLE:
         return None
+    if path.lower().endswith(".inc"):            # Pygments считает .inc POV-Ray; у нас это PHP или NASM
+        head = sample[:4096].lstrip()
+        return lexer_by_name("php" if head.startswith("<?") or "<?php" in head else "nasm")
     try:
         lx = get_lexer_for_filename(path, **_opts())
     except ClassNotFound:

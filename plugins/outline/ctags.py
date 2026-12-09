@@ -25,7 +25,7 @@ KINDS = {
     "covergroup": "class", "checker": "module", "modport": "interface", "property": None,
 }
 TYPES = {"class", "interface", "trait", "enum", "struct", "union"}
-FORCE = {".inc": "PHP", ".phtml": "PHP", ".php5": "PHP", ".php7": "PHP", ".php8": "PHP", ".ino": "C++",
+FORCE = {".asm": "Asm", ".nasm": "Asm", ".s": "Asm", ".inc": "PHP", ".phtml": "PHP", ".php5": "PHP", ".php7": "PHP", ".php8": "PHP", ".ino": "C++",
          ".mts": "TypeScript", ".cts": "TypeScript", ".vh": "Verilog", ".svh": "SystemVerilog"}
 _SPLIT = re.compile(r"::|\.|\\|/")
 
@@ -65,21 +65,22 @@ def _probe():
     return None
 
 
-def command(exe, path):
+def command(exe, path, lang=None):
     cmd = [exe, "--options=NONE", "--output-format=json", "--fields=+nKSe", "--sort=no", "--extras=-F",
            "-f", "-"]
-    lang = FORCE.get(os.path.splitext(path)[1].lower())
+    lang = lang or FORCE.get(os.path.splitext(path)[1].lower())
     if lang:
         cmd.append(f"--language-force={lang}")
     return cmd + ["--", path]
 
 
-def parse(path, text=None):
+def run(path, lang=None):
+    """Записи ctags для файла (список dict) или None — ctags нет / не справился."""
     exe = find()
     if not exe or not os.path.isfile(path):
         return None
     try:
-        r = subprocess.run(command(exe, path), capture_output=True, timeout=TIMEOUT,
+        r = subprocess.run(command(exe, path, lang), capture_output=True, timeout=TIMEOUT,
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -93,6 +94,13 @@ def parse(path, text=None):
             continue
         if isinstance(t, dict) and t.get("_type") == "tag":
             tags.append(t)
+    return tags
+
+
+def parse(path, text=None, lang=None):
+    tags = run(path, lang)
+    if tags is None:
+        return None
     tree = build(tags)
     return tree or None                           # пусто — пусть попробуют токены (язык не узнан и т.п.)
 

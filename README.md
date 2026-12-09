@@ -432,7 +432,9 @@ SELECT created_at, author, db_user, table_name, action, status FROM tclinux_ddl_
 **Структура кода**: Python — через `ast` (точно; файл с ошибкой — дальше по цепочке), остальное —
 `universal-ctags`, если установлен (`sudo apt install universal-ctags`, Fedora — `ctags`; в пакетах
 он в «рекомендуемых»), иначе — разбор по токенам Pygments (без установки, чуть грубее). Языки:
-Python, PHP, JS/TS, C/C++, Verilog/SystemVerilog (модули, экземпляры, task/function). Разбор —
+Python, PHP, JS/TS, C/C++, Verilog/SystemVerilog (модули, экземпляры, task/function), ассемблер —
+NASM/YASM (`.asm .nasm .inc`) и GNU as (`.s .S`): секции → метки → локальные `.x`, макросы, `equ`,
+`struc`; метки компилятора `.L123` не показываются. `.inc` с `<?php` — PHP, иначе NASM. Разбор —
 в фоне, большой файл не тормозит открытие.
 
 **PDF из markdown.** «Файл → Сохранить PDF» — средствами Qt, без внешних программ: то же, что видно

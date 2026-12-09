@@ -203,6 +203,79 @@ endmodule
     assert scan.parse("x.unknown", "x") is None
     print("outline scan ok")
 
+    # ---------- ассемблер: NASM и GNU as ----------
+    nasm = """; загрузчик
+%define STACK 0x7C00
+SECTORS equ 4
+%macro PRINT 1
+  .inner:
+  mov si, %1
+%endmacro
+struc point
+  .x: resw 1
+  .y: resw 1
+endstruc
+
+section .text
+global start
+start:
+    mov ax, STACK    ; fake: в комментарии
+.loop:
+    jmp .loop
+.done: ret
+print_str:
+.next: lodsb
+    db "a;b:", 0
+section .data
+msg: db "hi", 0
+..@internal:
+draw PROC
+draw ENDP
+"""
+    t = pkg.symbols("boot.asm", nasm)
+    assert names(t) == ["constant STACK", "constant SECTORS", "macro PRINT", "struct point", "  property .x",
+                        "  property .y", "namespace .text", "  label start", "    label .loop", "    label .done",
+                        "  label print_str", "    label .next", "namespace .data", "  label msg",
+                        "  function draw"], names(t)
+    assert t[3]["children"][1]["line"] == 10
+    gas = """\t.text
+\t.globl\tmain
+\t.type\tmain, @function
+main:
+.LFB0:
+\tpushq\t%rbp     # comment fake:
+\tcall\thelper
+helper:
+1:\tjmp 1b
+\t.section .rodata
+.LC0:
+\t.string "x: y"
+\t.macro SAVE reg
+\tpush \\reg
+\t.endm
+\t.equ BUFSZ, 64
+/* other:
+ */
+"""
+    t = pkg.symbols("f.S", gas)
+    assert names(t) == ["namespace .text", "  function main", "  label helper", "namespace .rodata",
+                        "  macro SAVE", "  constant BUFSZ"], names(t)
+    # .inc: <?php — PHP, иначе NASM (и подсветка тоже)
+    assert names(pkg.symbols("x.inc", "<?php\nfunction f() {}\n")) == ["function f"]
+    assert names(pkg.symbols("x.inc", "lbl:\n  ret\n")) == ["label lbl"]
+    import syntax
+    assert syntax.lexer_for("x.inc", "<?php x").name == "PHP" and syntax.lexer_for("x.inc", "mov ax, 1").name == "NASM"
+    # из ctags (Asm): то же дерево
+    ct = [{"_type": "tag", "name": ".text", "line": 1, "kind": "section"},
+          {"_type": "tag", "name": "start", "line": 2, "kind": "label"},
+          {"_type": "tag", "name": ".loop", "line": 3, "kind": "label"},
+          {"_type": "tag", "name": "N", "line": 4, "kind": "define"},
+          {"_type": "tag", "name": ".L5", "line": 5, "kind": "label"},
+          {"_type": "tag", "name": "x", "line": 6, "kind": "parameter"}]
+    assert names(pkg.asm.tree(pkg.asm.from_ctags(ct))) == ["namespace .text", "  label start", "    label .loop",
+                                                          "  constant N"]
+    print("outline asm ok")
+
     # ---------- ctags ----------
     tags = [
         {"_type": "tag", "name": "App\\Http", "line": 2, "kind": "namespace"},
@@ -358,6 +431,13 @@ JSON
     assert vm.text.textCursor().blockNumber() == 7
     vm.close()
 
+    asmf = os.path.join(docs, "boot.asm")
+    open(asmf, "w").write(nasm)
+    va = viewer.ViewerWindow(asmf, w)
+    va.show()
+    wait(va)
+    assert va.outline.isVisible() and va.outline.tree.topLevelItemCount() >= 2   # с ctags дерево может отличаться
+    va.close()
     # без структуры (txt) — панели нет; F8 — подсказка
     vt = viewer.ViewerWindow(txt, w)
     vt.show()

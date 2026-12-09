@@ -17,7 +17,7 @@ BADGE = {
     "struct": ("S", "type"), "union": ("U", "type"), "typedef": ("≡", "type"),
     "function": ("ƒ", "func"), "method": ("m", "func"), "prototype": ("ƒ", "proto"), "task": ("t", "func"),
     "property": ("p", "data"), "constant": ("c", "data"), "macro": ("#", "data"), "variable": ("v", "data"),
-    "instance": ("i", "inst"), "heading": ("H", "head"), "other": ("•", "proto"),
+    "instance": ("i", "inst"), "label": ("L", "func"), "heading": ("H", "head"), "other": ("•", "proto"),
 }
 COLORS = {   # светлая / тёмная
     "space": ("#7B3FA0", "#C38FE0"), "type": ("#B86A00", "#E5A050"), "func": ("#1565C0", "#6CB4FF"),
@@ -29,7 +29,7 @@ KIND_RU = {
     "interface": "интерфейс", "trait": "трейт", "enum": "перечисление", "struct": "структура",
     "union": "объединение", "typedef": "тип", "function": "функция", "method": "метод",
     "prototype": "объявление", "task": "задача (task)", "property": "свойство", "constant": "константа",
-    "macro": "макрос", "variable": "переменная", "instance": "экземпляр", "heading": "заголовок",
+    "macro": "макрос", "variable": "переменная", "instance": "экземпляр", "label": "метка", "heading": "заголовок",
     "other": "символ",
 }
 _icons: dict = {}

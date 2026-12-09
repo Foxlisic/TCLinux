@@ -43,7 +43,7 @@ VIEWER_KEYS = {
 OUTLINE_KINDS = (
     "namespace", "module", "package", "class", "interface", "trait", "enum", "struct", "union",
     "function", "method", "prototype", "property", "constant", "macro", "typedef", "variable",
-    "task", "instance", "heading", "other",
+    "task", "instance", "label", "heading", "other",
 )
 READ_LIMIT = 4 << 20                      # read_text: not more than 4 MB
 
