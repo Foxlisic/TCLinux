@@ -696,6 +696,10 @@ class FilePanel(QFrame):
             if k in (Qt.Key_Insert, Qt.Key_Space):
                 self.toggle_mark()
                 return True
+            if not ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier) and (
+                    k in (Qt.Key_QuoteLeft, Qt.Key_AsciiTilde) or ev.text() in ("`", "~", "ё", "Ё")):
+                self.load(os.path.expanduser("~"), fs=LOCAL)   # ` (в русской раскладке — ё) — домой
+                return True
             if k == Qt.Key_Delete:
                 self.window().op_delete(permanent=bool(ev.modifiers() & Qt.ShiftModifier))
                 return True
@@ -1305,7 +1309,8 @@ class MainWindow(QMainWindow):
             "Перечитать обе панели (активную — Ctrl+R)")
         tb.addAction(st.standardIcon(QStyle.SP_FileDialogToParent), "Вверх", lambda: self.active.go_up())
         tb.addAction(st.standardIcon(QStyle.SP_DirHomeIcon), "Домой",
-                     lambda: self.active.load(os.path.expanduser("~"), fs=LOCAL))
+                     lambda: self.active.load(os.path.expanduser("~"), fs=LOCAL)).setToolTip(
+            "Домашний каталог (` — клавиша слева от 1)")
         tb.addAction(st.standardIcon(QStyle.SP_DriveHDIcon), "Корень", lambda: self.active.load("/"))
         tb.addAction(_toolbar_icon("utilities-terminal", "terminal"), "Терминал", self.op_terminal).setToolTip(
             "Терминал в каталоге активной панели (на SFTP — ssh туда же)")

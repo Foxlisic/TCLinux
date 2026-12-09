@@ -77,7 +77,8 @@ DESK
 %{python3} -c "import ast,sys,glob; [ast.parse(open(f,encoding='utf-8').read(), f) for f in glob.glob('*.py')]"
 for t in tests/test_*.py; do
     case "$t" in */test_struct_log.py) continue ;; esac   # нужен PySide6 и экран
-    %{python3} "$t" >/dev/null || { echo "FAIL: $t"; exit 1; }
+    # вывод теста (нарочно сломанные плагины, предупреждения Qt) — только если тест упал
+    QT_QPA_PLATFORM=offscreen %{python3} "$t" > test.log 2>&1 || { echo "FAIL: $t"; tail -n 30 test.log; exit 1; }
 done
 
 %files

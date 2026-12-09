@@ -180,6 +180,13 @@ def register(api):
     w.cmd.selectAll()
     QTest.keyClick(w.cmd, Qt.Key_C, Qt.ControlModifier)
     assert QApplication.clipboard().text() == "echo hello" and w.clip_get() is None
+    # ` (и ё в русской раскладке) — домой
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    for key, text in ((Qt.Key_QuoteLeft, "`"), (Qt.Key_Ccedilla, "ё")):
+        L.load(left)
+        QApplication.sendEvent(L.tree, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier, text))
+        assert L.path == os.path.expanduser("~"), (text, L.path)
     # «Терминал» — кнопкой на панели инструментов; «.H» — переключатель скрытых
     tb_texts = [a.text() for tb in w.findChildren(type(w.findChild(tclinux.QToolBar))) for a in tb.actions()]
     assert "Терминал" in tb_texts and ".H" in tb_texts and "★ Закладки" in tb_texts, tb_texts

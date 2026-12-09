@@ -15,11 +15,20 @@ REV="${DEB_REVISION:-1}"
 OUT="$ROOT/dist"
 command -v dpkg-deb >/dev/null || { echo "Нет dpkg-deb — собирай на Debian/Ubuntu"; exit 1; }
 
-# тесты — до сборки: сломанное не пакуем (Qt-шный пропускаем: нужен экран)
+# тесты — до сборки: сломанное не пакуем. Вывод тестов (в т.ч. нарочно сломанных плагинов и
+# предупреждения Qt offscreen) — в журнал; на экран — только итог, а при ошибке — хвост журнала.
+LOG="$(mktemp)"
 for t in "$ROOT"/tests/test_*.py; do
     [[ "$t" == */test_struct_log.py ]] && continue
-    python3 "$t" >/dev/null || { echo "FAIL: $t — пакет не собран"; exit 1; }
+    if ! QT_QPA_PLATFORM=offscreen python3 "$t" >"$LOG" 2>&1; then
+        echo "FAIL: $(basename "$t") — пакет не собран. Конец вывода теста:"
+        tail -n 30 "$LOG"
+        rm -f "$LOG"
+        exit 1
+    fi
 done
+rm -f "$LOG"
+echo "Тесты: ok"
 
 PKG="$(mktemp -d)"
 trap 'rm -rf "$PKG"' EXIT
