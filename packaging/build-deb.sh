@@ -2,8 +2,11 @@
 # Собирает .deb для Debian 13+ / Ubuntu 24.04+ (и производных: Mint, Pop!_OS…).
 #
 #   packaging/build-deb.sh        нужен только dpkg-deb (есть в любом Debian/Ubuntu), сборка без root
+#   packaging/build-deb.sh --pip  то же, но БЕЗ зависимости от python3-pyside6.* — для систем, где
+#                                 в apt его нет (Ubuntu 22.04/24.04, Mint 21/22): PySide6 ставится
+#                                 через pip (--user или в ~/.venvs/tclinux), запускалка его найдёт
 #
-# Результат: dist/tclinux_<версия>_all.deb
+# Результат: dist/tclinux_<версия>_all.deb (--pip: tclinux_<версия>+pip_all.deb)
 # Установка: sudo apt install ./dist/tclinux_*_all.deb   (зависимости apt подтянет сам)
 # Удаление:  sudo apt remove tclinux
 set -euo pipefail
@@ -12,6 +15,22 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$ROOT/version.py")"
 [[ -n "$VERSION" ]] || { echo "Не нашёл __version__ в version.py"; exit 1; }
 REV="${DEB_REVISION:-1}"
+PIP=0
+for a in "$@"; do
+    case "$a" in
+        --pip) PIP=1 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        *) echo "Неизвестный параметр: $a (есть --pip)"; exit 1 ;;
+    esac
+done
+if [[ $PIP == 1 ]]; then
+    REV="$REV+pip"
+    DEPENDS="python3 (>= 3.10)"
+    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, libglib2.0-bin"
+else
+    DEPENDS="python3 (>= 3.10), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets"
+    RECOMMENDS="python3-pygments, python3-paramiko, python3-keyring, qt6-svg-plugins, libglib2.0-bin"
+fi
 OUT="$ROOT/dist"
 command -v dpkg-deb >/dev/null || { echo "Нет dpkg-deb — собирай на Debian/Ubuntu"; exit 1; }
 
@@ -53,9 +72,29 @@ Files: *
 License: Proprietary
 EOF
 
+# запускалка: первый python3, который видит PySide6 — свой ($TCLINUX_PYTHON), системный (apt или
+# pip --user), venv ~/.venvs/tclinux. Проверка — find_spec (без загрузки Qt, ~30 мс)
 cat > "$PKG/usr/bin/tclinux" <<'EOF'
 #!/bin/sh
-exec /usr/bin/python3 /usr/share/tclinux/tclinux.py "$@"
+APP=/usr/share/tclinux/tclinux.py
+for py in "${TCLINUX_PYTHON:-}" /usr/bin/python3 "$HOME/.venvs/tclinux/bin/python"; do
+    [ -n "$py" ] && [ -x "$py" ] || continue
+    if "$py" -c 'import importlib.util as u, sys; sys.exit(u.find_spec("PySide6") is None)' 2>/dev/null; then
+        exec "$py" "$APP" "$@"
+    fi
+done
+msg="Не найден PySide6. Поставь одно из:
+  sudo apt install python3-pyside6.qtwidgets        (Debian 13+, Ubuntu 25.04+)
+  python3 -m venv ~/.venvs/tclinux && ~/.venvs/tclinux/bin/pip install PySide6
+  pip install --user --break-system-packages PySide6
+или укажи свой python: TCLINUX_PYTHON=/путь/к/python tclinux"
+echo "TCLinux: $msg" >&2
+if [ ! -t 2 ]; then                       # запуск из меню — терминала нет, покажем окном
+    if command -v zenity >/dev/null 2>&1; then zenity --error --title=TCLinux --no-wrap --text="$msg"
+    elif command -v notify-send >/dev/null 2>&1; then notify-send -u critical TCLinux "$msg"
+    fi
+fi
+exit 1
 EOF
 chmod 0755 "$PKG/usr/bin/tclinux"
 
@@ -100,8 +139,8 @@ Maintainer: TCLinux <tclinux@localhost>
 Installed-Size: $SIZE
 Section: utils
 Priority: optional
-Depends: python3 (>= 3.10), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets
-Recommends: python3-pygments, python3-paramiko, python3-keyring, qt6-svg-plugins, libglib2.0-bin
+Depends: $DEPENDS
+Recommends: $RECOMMENDS
 Suggests: python3-pymysql, python3-psycopg, pandoc, texlive-xetex, texlive-lang-cyrillic, weasyprint, python3-markdown
 Description: Two-panel file manager in the spirit of Total Commander
  TCLinux (PySide6/Qt6): local files and SFTP in the same panels, tabs and

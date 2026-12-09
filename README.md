@@ -60,8 +60,23 @@ sudo apt install ./dist/tclinux_*_all.deb       # apt подтянет PySide6 �
 ```
 
 Драйверы БД — по желанию: `sudo apt install python3-pymysql python3-psycopg`. Удалить: `sudo apt remove tclinux`.
-Байткод собирается при установке под системный python и убирается при удалении. В Ubuntu 24.04
-пакет не встанет — нет `python3-pyside6.*`; там вариант 1.
+Байткод собирается при установке под системный python и убирается при удалении.
+
+**Ubuntu 22.04/24.04, Mint 21/22** — в их apt нет `python3-pyside6.*` (обычный пакет не встанет:
+«Неразрешимая зависимость: python3-pyside6.qtcore»). Для них — пакет без этой зависимости, PySide6 из pip:
+
+```bash
+packaging/build-deb.sh --pip                    # dist/tclinux_<версия>-1+pip_all.deb
+sudo apt install ./dist/tclinux_*+pip_all.deb
+# PySide6 — одно из двух:
+python3 -m venv ~/.venvs/tclinux && ~/.venvs/tclinux/bin/pip install PySide6 pygments paramiko keyring
+pip install --user --break-system-packages PySide6
+```
+
+Запускалка `/usr/bin/tclinux` берёт первый python, который видит PySide6: `$TCLINUX_PYTHON`,
+системный `/usr/bin/python3` (apt или `pip --user`), `~/.venvs/tclinux/bin/python`. Не нашла —
+скажет, что поставить (из меню — окном). `dpkg -i --force-depends` не нужен: apt потом считает
+систему сломанной.
 
 ## Запуск
 
