@@ -242,6 +242,19 @@ def _remote_ok(ctx):
     return True
 
 
+def cmd_state(ctx):
+    """Окно «Состояние»: три группы с галочками, «Добавить в коммит», «Коммит…»."""
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    from .state_dialog import StateDialog
+    dlg = StateDialog(ctx, root)
+    dlg.exec()
+    ctx.reload(both=True)
+    if dlg.go_commit:
+        cmd_commit(ctx)
+
+
 def cmd_choose(ctx):
     root = _repo_for(ctx)
     if root is None:
@@ -469,6 +482,7 @@ def _branch_dialog(ctx, names, current):
 
 # ------------------------------------------------------------------ регистрация
 _COMMANDS = [
+    ("state", "&Состояние…", cmd_state),
     ("diff", "&Изменения (diff)", cmd_diff),
     ("add", "&Добавить в индекс", cmd_add),
     ("commit", "&Коммит…", cmd_commit),
@@ -485,8 +499,19 @@ def _panel_status(path):
     return gc.compute_for(path)
 
 
+MENU = "G&IT"                                  # своё меню в главной строке, перед «Плагины»
+# эти команды есть и в меню правой кнопки — когда панель в git-репозитории
+_IN_CONTEXT = {"state", "diff", "add", "restore", "log"}
+
+
+def _in_repo(ctx):
+    """Для меню правой кнопки: мгновенно, без процессов — только поиск .git вверх."""
+    return ctx.kind == "local" and gc.find_root(ctx.path) is not None
+
+
 def register(api):
     for cid, title, fn in _COMMANDS:
-        api.command(cid, title, fn, where="files")
-    api.command("git", "Git…", cmd_choose, key="F12", where="files")
+        api.command(cid, title, fn, where="files", menu=MENU,
+                    context=cid in _IN_CONTEXT, visible=_in_repo if cid in _IN_CONTEXT else None)
+    api.command("git", "Все команды…", cmd_choose, key="F12", where="files", menu=MENU)
     api.panel_status(_panel_status)

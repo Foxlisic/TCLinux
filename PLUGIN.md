@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **3**).
+This document is the complete contract for TCLinux plugins (API version **4**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`3` if you use `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -80,7 +80,7 @@ Rules:
 
 ## 5. `api` — registration (`plugin_api.PluginAPI`)
 
-### `api.command(id, title, run, key=None, where="files")`
+### `api.command(id, title, run, key=None, where="files", menu=None, context=False, visible=None)`
 
 | Argument | Meaning |
 |---|---|
@@ -89,6 +89,12 @@ Rules:
 | `run` | function `run(ctx) -> None` |
 | `key` | optional hotkey in Qt notation: `"F9"`, `"Ctrl+Alt+M"`, `"Shift+F2"` |
 | `where` | `"files"` (default) — only in file panels (local or SFTP); `"any"` — also in database panels |
+| `menu` | **[API 4]** title of an own top-level menu instead of «Плагины», e.g. `"G&IT"`. It is placed right before «Плагины»; commands of several plugins with the same title share it. Use for a plugin with many commands that people use daily |
+| `context` | **[API 4]** `True` — also show the command in the right-click menu of a panel (after the program's own Открыть / Копировать / Вырезать / Вставить / Переименовать / Удалить). Several commands with the same `menu` (or of the same plugin) become a submenu; one command — a plain item |
+| `visible` | **[API 4]** `visible(ctx) -> bool`: show the command in the right-click menu only when `True` (e.g. "only inside a git repository"). Called in the **UI thread** every time the menu opens: must be instant — no processes, no network, no big file reads. An exception = not shown |
+
+The right-click menu puts the cursor on the clicked item first (marks are kept), so in `run(ctx)`
+`ctx.current` is the clicked item and `ctx.selected` is the marked items or that one item.
 
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
@@ -262,7 +268,7 @@ inside `ctx.run_bg`, and only when `ctx.is_local` is `True`.
 | `ctx.warn(text)` | warning box |
 | `ctx.ask(text) -> bool` | Yes/No question |
 | `ctx.status(text, ms=5000)` | message in the status bar (preferred for "nothing to do") |
-| `ctx.color(name)` | **[API 2]** `"#rrggbb"` of the current light/dark theme: `"text"`, `"bg"`, `"hint"`, `"error"`, `"ok"`, `"accent"` — never hard-code colors in your dialogs |
+| `ctx.color(name)` | **[API 2]** `"#rrggbb"` of the current light/dark theme: `"text"`, `"bg"`, `"hint"`, `"error"`, `"ok"`, `"accent"`; **[API 4]** also the panel status colors `"modified"`, `"added"`, `"renamed"`, `"untracked"`, `"conflict"`, `"ignored"`, `"changed_inside"` — never hard-code colors in your dialogs |
 | `raise PluginError(text)` | stop the command and show `text` as a warning (no traceback) |
 
 Any other exception is caught by TCLinux and shown as "Ошибка плагина" with the exception

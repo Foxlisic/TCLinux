@@ -408,3 +408,76 @@ def hooks_present(root: str) -> bool:
 
 def hooks_note(root: str) -> str:
     return ("Будут выполнены хуки репозитория, если они есть." if hooks_present(root) else "")
+
+
+# ------------------------------------------------------------------ окно «Состояние»
+_LETTER = {"M": "изменён", "T": "тип изменён", "A": "новый", "D": "удалён", "R": "переименован",
+           "C": "скопирован", "U": "конфликт"}
+
+
+class Row:
+    """Строка окна «Состояние»: файл, его состояние в группе, галочка по умолчанию."""
+    __slots__ = ("group", "path", "state", "tag", "old", "checked")
+
+    def __init__(self, group, path, state, tag, old="", checked=True):
+        self.group, self.path, self.state, self.tag, self.old, self.checked = group, path, state, tag, old, checked
+
+    def __repr__(self):
+        return f"Row({self.group}, {self.path!r}, {self.state!r}, checked={self.checked})"
+
+
+GROUPS = (("changed", "Изменения"), ("staged", "Добавлено"), ("untracked", "Не добавлено в коммит"))
+
+
+def state_rows(status) -> list:
+    """Status -> строки трёх групп:
+    changed   — отслеживаемые файлы, изменённые на диске, но не добавленные (буква Y), и конфликты;
+    staged    — уже в индексе, пойдут в коммит (буква X);
+    untracked — новые файлы, о которых git ещё не знает.
+    Файл, у которого часть изменений добавлена, а часть — нет (XY = MM), есть в обеих группах.
+    Конфликты по умолчанию без галочки: «добавить» = объявить конфликт решённым."""
+    rows = []
+    for e in (status.entries if status else ()):
+        x, y = (e.xy + "..")[:2]
+        if e.tag == CONFLICT:
+            rows.append(Row("changed", e.path, "конфликт", CONFLICT, checked=False))
+            continue
+        if e.tag == UNTRACKED:
+            rows.append(Row("untracked", e.path, "новая папка" if e.path.endswith("/") else "новый",
+                            UNTRACKED))
+            continue
+        if e.tag == IGNORED:
+            continue
+        if x not in (".", " ", "?"):
+            state = _LETTER.get(x, x)
+            if e.tag == RENAMED and e.old:
+                state = f"{state} (было: {e.old})"
+            rows.append(Row("staged", e.path, state, ADDED if x == "A" else (RENAMED if x in "RC" else MODIFIED),
+                            old=e.old if x in "RC" else ""))
+        if y not in (".", " ", "?"):
+            rows.append(Row("changed", e.path, _LETTER.get(y, y), MODIFIED))
+    return sorted(rows, key=lambda r: (r.group, r.path.lower()))
+
+
+def apply_rows(root: str, rows, initial: bool = False):
+    """Сделать индекс таким, как отмечено галочками: отмеченное в «Изменения»/«Не добавлено» —
+    добавить, снятое в «Добавлено» — убрать из коммита (файл на диске не меняется).
+    -> (добавлено, убрано, [ошибки])"""
+    unstage, add = [], []
+    for r in rows:
+        if r.group == "staged" and not r.checked:
+            unstage += [r.path] + ([r.old] if r.old else [])
+        elif r.group in ("changed", "untracked") and r.checked:
+            add.append(r.path)
+    errors = []
+    if unstage:
+        # без коммитов «restore --staged» не к чему возвращать — просто убираем из индекса
+        args = (["rm", "--cached", "-r", "-q", "--"] if initial else ["restore", "--staged", "--"]) + unstage
+        res = run_git(root, *args, readonly=False, timeout=WRITE_TIMEOUT)
+        if res is None or res.returncode:
+            errors.append(err_text(res))
+    if add:
+        res = run_git(root, "add", "--", *add, readonly=False, timeout=WRITE_TIMEOUT)
+        if res is None or res.returncode:
+            errors.append(err_text(res))
+    return len(add), len([r for r in rows if r.group == "staged" and not r.checked]), errors

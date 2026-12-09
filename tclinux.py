@@ -46,7 +46,7 @@ from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh
 from settings_dialog import SettingsDialog
 from viewer import ViewerWindow
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence,
                            QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (
@@ -278,6 +278,8 @@ class FilePanel(QFrame):
         self.is_active = False
         self.tree.setItemDelegate(CursorDelegate(self))
         self.tree.itemDoubleClicked.connect(lambda it, _c: self.enter(it))
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)          # правая кнопка — меню файла
+        self.tree.customContextMenuRequested.connect(self._context_menu)
         self.tree.installEventFilter(self)
         self.tree.viewport().installEventFilter(self)
 
@@ -529,6 +531,17 @@ class FilePanel(QFrame):
             color = C.FG_FILE
         for c in range(5):
             it.setForeground(c, QBrush(color))
+
+    def _context_menu(self, pos):
+        """Правая кнопка: курсор — на элемент под мышью (выделение не трогаем), панель — активной."""
+        w = self.window()
+        if not hasattr(w, "show_context_menu"):
+            return
+        item = self.tree.itemAt(pos)
+        if item is not None and item.data(0, ROLE_PATH) not in self.marked:
+            self.tree.setCurrentItem(item)
+        w.set_active(self)
+        w.show_context_menu(self, item, self.tree.viewport().mapToGlobal(pos))
 
     def apply_status(self, marks: dict, note: str):
         """Пометки плагинов пришли из фона: цвет имени + подсказка; заметка — в заголовок."""
@@ -1638,6 +1651,133 @@ class MainWindow(QMainWindow):
                                      rmtime=e.mtime, rsize=e.size)
         return local
 
+    # ---------- правая кнопка: меню файла ----------
+    def show_context_menu(self, panel, item, global_pos):
+        m = self.build_context_menu(panel, item)
+        try:
+            if not m.isEmpty():
+                m.exec(global_pos)
+        finally:
+            m.deleteLater()                # меню — на один показ; иначе копились бы в окне
+
+    def build_context_menu(self, panel, item):
+        """Меню правой кнопки: открыть, копировать/вырезать/вставить, переименовать, удалить —
+        и команды плагинов (context=True), сгруппированные по их меню."""
+        m = QMenu(self)
+        db = scheme(panel.fs) == "db"
+        ro = bool(getattr(panel.fs, "readonly", False))
+        on_file = item is not None and item.data(0, ROLE_SORT) != ".."
+        if not db:
+            if on_file:
+                m.addAction("&Открыть\tEnter", lambda: panel.enter(item))
+                m.addSeparator()
+                m.addAction("&Копировать", lambda: self.clip_put(panel, cut=False))
+                a = m.addAction("&Вырезать", lambda: self.clip_put(panel, cut=True))
+                a.setEnabled(not ro)
+            a = m.addAction("Вст&авить", lambda: self.clip_paste(panel))
+            a.setEnabled(not ro and self.clip_get() is not None)
+            m.addSeparator()
+            if on_file:
+                a = m.addAction("&Переименовать…\tShift+F6", self.op_rename)
+                a.setEnabled(not ro)
+                a = m.addAction("&Удалить…\tF8", self.op_delete)
+                a.setEnabled(not ro)
+            else:
+                a = m.addAction("Создать &каталог…\tF7", self.op_mkdir)
+                a.setEnabled(not ro)
+        for title, cmds in self.plugins.context_commands(panel):
+            m.addSeparator()
+            sub = m.addMenu(title) if len(cmds) > 1 else m
+            for text, fn in cmds:
+                sub.addAction(text, fn)
+        return m
+
+    # ---------- буфер обмена файлов ----------
+    CLIP_MIME = "application/x-tclinux-files"     # «это скопировали мы» — с FS (SFTP, архив) и путями
+
+    def clip_put(self, panel, cut: bool):
+        paths = panel.selected_paths()
+        if not paths:
+            return
+        self.file_clip = {"fs": panel.fs, "paths": list(paths), "cut": cut}
+        md = QMimeData()
+        token = f"{id(self.file_clip)}"
+        md.setData(self.CLIP_MIME, token.encode())
+        self._clip_token = token
+        if panel.fs.local:                         # для Nautilus, Dolphin, Thunar и т.п.
+            md.setUrls([QUrl.fromLocalFile(p) for p in paths])
+            md.setData("x-special/gnome-copied-files",
+                       (("cut" if cut else "copy") + "\n" +
+                        "\n".join(QUrl.fromLocalFile(p).toString(QUrl.FullyEncoded) for p in paths)).encode())
+        md.setText("\n".join(panel.fs.uri(p) for p in paths))
+        QApplication.clipboard().setMimeData(md)
+        verb = "Вырезано" if cut else "Скопировано"
+        self.statusBar().showMessage(f"{verb} в буфер: {self.describe(paths)} — «Вставить» в нужной папке", 5000)
+
+    def clip_get(self):
+        """Что вставлять: (fs, пути, вырезать?) — наше копирование (в т.ч. с SFTP / из архива)
+        или файлы, скопированные в другом файловом менеджере. None — нечего."""
+        md = QApplication.clipboard().mimeData()
+        if md is None:
+            return None
+        clip = getattr(self, "file_clip", None)
+        if clip and md.hasFormat(self.CLIP_MIME) and bytes(md.data(self.CLIP_MIME)).decode() == self._clip_token:
+            if getattr(clip["fs"], "closed", False):
+                return None
+            return clip["fs"], clip["paths"], clip["cut"]
+        if md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            if paths:
+                cut = bytes(md.data("x-special/gnome-copied-files")).startswith(b"cut")
+                return LOCAL, paths, cut
+        return None
+
+    def clip_paste(self, panel):
+        got = self.clip_get()
+        if got is None:
+            self.statusBar().showMessage("В буфере нет файлов", 4000)
+            return
+        if scheme(panel.fs) == "db" or getattr(panel.fs, "readonly", False):
+            self.statusBar().showMessage("Сюда вставлять нельзя: только чтение", 5000)
+            return
+        src_fs, paths, cut = got
+        if cut and getattr(src_fs, "readonly", False):
+            cut = False                            # из архива можно только скопировать
+        dst_fs, dst = panel.fs, panel.path
+        same = src_fs.same(dst_fs)
+        pairs = []
+        for s in paths:
+            d = posixpath.join(dst, posixpath.basename(s.rstrip("/")))
+            if same and posixpath.dirname(s.rstrip("/")) == dst:
+                if cut:
+                    continue                       # вырезали и вставили туда же — ничего не делать
+                d = self._copy_name(dst_fs, d)     # копия рядом: «имя (копия).ext»
+            pairs.append((s, d))
+        if not pairs:
+            return
+        errors = self.bg("Перемещение" if cut else "Копирование",
+                         lambda ui: fileops.Transfer(ui, cut, src_fs, dst_fs).run(pairs))
+        if cut and not errors:                     # перенесли — в буфере больше нечего вставлять
+            self.file_clip = None
+            QApplication.clipboard().clear()
+        self.after_op(errors)
+        self.set_active(panel)
+        panel.load(panel.path, select=posixpath.basename(pairs[0][1]))
+
+    @staticmethod
+    def _copy_name(fs, path):
+        """Свободное имя для копии рядом: a.txt -> a (копия).txt, a (копия 2).txt, …"""
+        folder, name = posixpath.split(path)
+        stem, ext = posixpath.splitext(name)
+        if name.startswith(".") and stem == name:
+            stem, ext = name, ""
+        n = 1
+        while True:
+            cand = posixpath.join(folder, f"{stem} (копия{'' if n == 1 else ' ' + str(n)}){ext}")
+            if not fs.lexists(cand):
+                return cand
+            n += 1
+
     # ---------- открыть файл: плагины → архив как папка → приложение системы ----------
     def open_file(self, panel, path):
         """Enter / двойной клик по файлу."""
@@ -1751,6 +1891,9 @@ class MainWindow(QMainWindow):
         for p in self.all_panels():
             if isinstance(p.fs, ArchiveFS):
                 used.update(id(x) for x in p.fs.chain())
+        clip = getattr(self, "file_clip", None)
+        if clip and isinstance(clip["fs"], ArchiveFS):   # скопировали из архива — он нужен до «Вставить»
+            used.update(id(x) for x in clip["fs"].chain())
         for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS)]:
             if id(afs) in used:
                 continue

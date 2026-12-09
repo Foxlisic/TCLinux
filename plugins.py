@@ -20,8 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QListWidgetItem, QMessageBox,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QMessageBox, QVBoxLayout)
 
 import plugin_api
 from bg import run_bg
@@ -147,6 +147,8 @@ class Host:
 
     def color(self, name):
         from theme import C
+        if name in STATUS_TAGS:
+            return getattr(C, "ST_" + name.upper()).name()
         return {"text": C.TEXT, "bg": C.BG, "hint": C.HINT, "error": C.ERROR, "ok": C.WRITABLE_FG,
                 "accent": C.ACTIVE_HDR}[name].name()
 
@@ -186,6 +188,7 @@ class PluginManager:
         self.plugins: list[Plugin] = []
         self.actions: list[QAction] = []
         self.menu = menu                                    # «Плагины» в главном меню
+        self.top_menus = {}                                 # свои меню плагинов: заголовок -> QMenu
 
     # ---------- состояние ----------
     def enabled(self, p: Plugin) -> bool:
@@ -208,6 +211,10 @@ class PluginManager:
             self.main.removeAction(a)
         self.actions.clear()
         self.menu.clear()
+        for m in self.top_menus.values():                   # свои меню плагинов — заново
+            self.main.menuBar().removeAction(m.menuAction())
+            m.deleteLater()
+        self.top_menus.clear()
         self.plugins = discover()
         taken = {}                                         # клавиша -> кто занял
         for p in self.plugins:
@@ -249,8 +256,41 @@ class PluginManager:
                 taken[norm] = p.name
                 a.setShortcut(seq)
                 self.main.addAction(a)                      # клавиша работает в любом месте окна
-        self.menu.addAction(a)
+        self.target_menu(c).addAction(a)
         self.actions.append(a)
+
+    def target_menu(self, c):
+        """Куда в главном меню: своё меню плагина (menu=…) — перед «Плагины», иначе «Плагины»."""
+        if not c.menu:
+            return self.menu
+        key = c.menu.replace("&", "").strip().lower()
+        m = self.top_menus.get(key)
+        if m is None:
+            m = QMenu(c.menu, self.main)
+            self.main.menuBar().insertMenu(self.menu.menuAction(), m)
+            self.top_menus[key] = m
+        return m
+
+    # ---------- контекстное меню (правая кнопка) ----------
+    def context_commands(self, panel):
+        """[(группа, [(заголовок, функция)])] для правой кнопки в этой панели.
+        Группа — меню плагина (menu=…) или имя плагина; visible(ctx) решает, показывать ли."""
+        groups = {}
+        is_db = getattr(panel.fs, "scheme", "") == "db"
+        for p in self.plugins:
+            for c in p.commands:
+                if not c.context or (c.where == "files" and is_db):
+                    continue
+                if c.visible is not None:
+                    try:
+                        ctx = Context(self.host, self.store(p.id), self.main.save_settings, panel=panel)
+                        if not c.visible(ctx):
+                            continue
+                    except Exception:                       # noqa: BLE001 — не уверены — не показываем
+                        continue
+                title = (c.menu or p.name).replace("&", "").strip()
+                groups.setdefault(title, []).append((c.title, lambda c=c: self.run(c, panel)))
+        return list(groups.items())
 
     # ---------- архивы и «открыть файл» ----------
     def archive_format(self, name: str):
@@ -327,13 +367,13 @@ class PluginManager:
             except RuntimeError:
                 pass
 
-    def run(self, c):
-        p = self.main.active
+    def run(self, c, panel=None):
+        p = panel or self.main.active
         if c.where == "files" and getattr(p.fs, "scheme", "") == "db":
             self.main.statusBar().showMessage(f"«{c.title.replace('&', '')}» — только в файловой панели", 5000)
             return
         try:
-            ctx = Context(self.host, self.store(c.plugin_id), self.main.save_settings)
+            ctx = Context(self.host, self.store(c.plugin_id), self.main.save_settings, panel=p)
             c.fn(ctx)
         except plugin_api.PluginError as e:
             QMessageBox.warning(self.main, c.title.replace("&", ""), str(e))

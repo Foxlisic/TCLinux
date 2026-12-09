@@ -13,13 +13,13 @@
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QProxyStyle, QStyle, QStyleFactory
 
 MODES = [("system", "Как в системе"), ("light", "Светлая"), ("dark", "Тёмная")]
 
 LIGHT = dict(
-    BG="#FFFFFF", TEXT="#000000", ALT_BASE="#F6F6F6",
+    BG="#FFFFFF", TEXT="#000000", ALT_BASE="#F6F6F6", CHECK_BORDER="#8A8A8A",
     FG_FILE="#000000", FG_DIR="#000000", FG_MARKED="#E00000", FG_HIDDEN="#8A8A8A",
     ACTIVE_HDR="#0A246A", INACTIVE_HDR="#808080",
     CURSOR_ACTIVE="#0A246A", CURSOR_ACTIVE_TEXT="#FFFFFF",
@@ -40,7 +40,7 @@ LIGHT = dict(
 )
 
 DARK = dict(
-    BG="#1E1F22", TEXT="#DCDCDC", ALT_BASE="#26282B",
+    BG="#1E1F22", TEXT="#DCDCDC", ALT_BASE="#26282B", CHECK_BORDER="#8A8D93",
     FG_FILE="#DCDCDC", FG_DIR="#E8E8E8", FG_MARKED="#FF6B6B", FG_HIDDEN="#7D8085",
     ACTIVE_HDR="#2F5FA8", INACTIVE_HDR="#4A4D52",
     CURSOR_ACTIVE="#2F5FA8", CURSOR_ACTIVE_TEXT="#FFFFFF",
@@ -98,6 +98,17 @@ class AltNavStyle(QProxyStyle):
         if hint == QStyle.SH_MenuBar_AltKeyNavigation:
             return 1
         return super().styleHint(hint, option, widget, data)
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        super().drawPrimitive(element, option, painter, widget)
+        # в тёмной теме Fusion рисует рамку флажка почти цветом фона — пустой флажок не виден
+        if C.dark and element in (QStyle.PE_IndicatorCheckBox, QStyle.PE_IndicatorItemViewItemCheck):
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing, False)
+            painter.setPen(QPen(C.CHECK_BORDER, 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
+            painter.restore()
 
 
 def _dark_palette():

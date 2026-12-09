@@ -11,7 +11,9 @@ Deliberately absent: writing to databases, passwords and secrets, direct access 
 
 API history: 1 — commands, Context. 2 — archives as folders (api.archive), «open file» hooks
 (api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). 3 — marks on panel items and
-a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True).
+a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True). 4 — commands
+in an own top-level menu (menu=), in the right-click menu (context=, visible=), status colors in
+ctx.color().
 Plugins written for older versions still load.
 """
 import posixpath
@@ -20,7 +22,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 3
+API_VERSION = 4
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -115,8 +117,9 @@ class StatusProvider:
 
 
 class Command:
-    def __init__(self, plugin_id, cid, title, fn, key, where):
+    def __init__(self, plugin_id, cid, title, fn, key, where, menu=None, context=False, visible=None):
         self.plugin_id, self.id, self.title, self.fn, self.key, self.where = plugin_id, cid, title, fn, key, where
+        self.menu, self.context, self.visible = menu, context, visible
 
 
 class PluginAPI:
@@ -132,7 +135,8 @@ class PluginAPI:
         self.status_providers: list[StatusProvider] = []
         self._store = store
 
-    def command(self, id: str, title: str, run, key: str | None = None, where: str = "files"):
+    def command(self, id: str, title: str, run, key: str | None = None, where: str = "files",
+                menu: str | None = None, context: bool = False, visible=None):
         """Add a command: item in the «Плагины» menu, optional hotkey.
 
         id     — short unique name within the plugin, [a-z0-9_-]
@@ -140,12 +144,22 @@ class PluginAPI:
         run    — function run(ctx: Context) -> None
         key    — "F9", "Ctrl+Alt+M", … (Qt key sequence); keys of the program are refused
         where  — "files": only in file panels (local/SFTP); "any": also in database panels
+        menu   — [API 4] title of an own top-level menu instead of «Плагины» ("G&IT"); commands of
+                 several plugins with the same title share it; it stands right before «Плагины»
+        context — [API 4] also show the command in the right-click menu of a panel item
+        visible — [API 4] function visible(ctx) -> bool: show it in the right-click menu only when
+                 True. Called in the UI thread each time the menu opens: must be instant (no
+                 processes, no network); an exception = not shown
         """
         if not callable(run):
             raise TypeError("run must be callable")
         if where not in ("files", "any"):
             raise ValueError("where must be 'files' or 'any'")
-        self.commands.append(Command(self.plugin_id, id, title, run, key, where))
+        if visible is not None and not callable(visible):
+            raise TypeError("visible must be callable")
+        if menu is not None and not str(menu).replace("&", "").strip():
+            raise ValueError("menu must be a non-empty title")
+        self.commands.append(Command(self.plugin_id, id, title, run, key, where, menu, bool(context), visible))
 
     def archive(self, suffixes, open, title: str = ""):
         """[API 2] Show files with these suffixes as folders: Enter goes inside, F5 copies out.
@@ -218,7 +232,7 @@ class Progress:
         return self._ui.cancel.is_set()
 
 
-COLORS = ("text", "bg", "hint", "error", "ok", "accent")
+COLORS = ("text", "bg", "hint", "error", "ok", "accent")   # + [API 4] every STATUS_TAGS key
 
 
 class Context:
@@ -308,9 +322,10 @@ class Context:
 
     def color(self, name: str) -> str:
         """[API 2] '#rrggbb' of the current theme (light/dark) for your own widgets:
-        "text", "bg", "hint", "error", "ok", "accent"."""
-        if name not in COLORS:
-            raise ValueError(f"color: one of {', '.join(COLORS)}")
+        "text", "bg", "hint", "error", "ok", "accent"; [API 4] also the status colors of the panel:
+        "modified", "added", "renamed", "untracked", "conflict", "ignored", "changed_inside"."""
+        if name not in COLORS and name not in STATUS_TAGS:
+            raise ValueError(f"color: one of {', '.join(COLORS + tuple(STATUS_TAGS))}")
         return self._h.color(name)
 
     # ---------- plugin settings (persist between runs) ----------
