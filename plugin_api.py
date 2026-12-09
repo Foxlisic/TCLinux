@@ -27,7 +27,7 @@ API_VERSION = 4
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
     "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
-    "Ctrl+B", "Ctrl+C", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
+    "Ctrl+B", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
     "Ctrl+T", "Ctrl+U", "Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Up", "Ctrl+Shift+Up",
     "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Backspace", "Insert", "Delete",
     "Shift+Delete", "Space", "Esc",

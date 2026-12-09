@@ -502,6 +502,7 @@ def _panel_status(path):
 MENU = "G&IT"                                  # своё меню в главной строке, перед «Плагины»
 # эти команды есть и в меню правой кнопки — когда панель в git-репозитории
 _IN_CONTEXT = {"state", "diff", "add", "restore", "log"}
+_KEYS = {"state": "Ctrl+I"}                    # «Состояние» — самая частая
 
 
 def _in_repo(ctx):
@@ -511,7 +512,7 @@ def _in_repo(ctx):
 
 def register(api):
     for cid, title, fn in _COMMANDS:
-        api.command(cid, title, fn, where="files", menu=MENU,
+        api.command(cid, title, fn, where="files", menu=MENU, key=_KEYS.get(cid),
                     context=cid in _IN_CONTEXT, visible=_in_repo if cid in _IN_CONTEXT else None)
     api.command("git", "Все команды…", cmd_choose, key="F12", where="files", menu=MENU)
     api.panel_status(_panel_status)

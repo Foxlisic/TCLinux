@@ -124,6 +124,7 @@ try:
     assert bar.index("G&IT") == bar.index("&Плагины") - 1, bar
     gitmenu = [a.menu() for a in w.menuBar().actions() if a.text() == "G&IT"][0]
     assert [a.text().split("\t")[0] for a in gitmenu.actions()][0] == "&Состояние…"
+    assert gitmenu.actions()[0].shortcut().toString() == "Ctrl+I"           # «Состояние» — Ctrl+I
     # правая кнопка: в репозитории — подменю GIT, вне — нет
     L = w.lside.current()
     m = w.build_context_menu(L, None)

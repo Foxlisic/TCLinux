@@ -157,6 +157,32 @@ def register(api):
     w.gc_archives()
     w.clip_paste(R)
     assert open(os.path.join(right, "in.txt")).read() == "a.txt"
+    # клавиши в списке: Ctrl+C / Ctrl+X / Ctrl+V — буфер файлов; в поле ввода — обычный текст
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    L.load(left); R.load(right)
+    for n in list(os.listdir(right)):
+        p = os.path.join(right, n)
+        shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+    R.load(right)
+    L.tree.setCurrentItem(item(L, "a.txt"))
+    QTest.keyClick(L.tree, Qt.Key_C, Qt.ControlModifier)
+    QTest.keyClick(R.tree, Qt.Key_V, Qt.ControlModifier)
+    assert os.listdir(right) == ["a.txt"] and os.path.exists(os.path.join(left, "a.txt"))
+    R.load(right)
+    R.tree.setCurrentItem(item(R, "a.txt"))
+    QTest.keyClick(R.tree, Qt.Key_X, Qt.ControlModifier)
+    os.makedirs(os.path.join(left, "dst"))
+    L.load(os.path.join(left, "dst"))
+    QTest.keyClick(L.tree, Qt.Key_V, Qt.ControlModifier)
+    assert os.listdir(os.path.join(left, "dst")) == ["a.txt"] and os.listdir(right) == []
+    w.cmd.setText("echo hello")                                         # командная строка
+    w.cmd.selectAll()
+    QTest.keyClick(w.cmd, Qt.Key_C, Qt.ControlModifier)
+    assert QApplication.clipboard().text() == "echo hello" and w.clip_get() is None
+    # «Терминал» — кнопкой на панели инструментов; «.H» — переключатель скрытых
+    tb_texts = [a.text() for tb in w.findChildren(type(w.findChild(tclinux.QToolBar))) for a in tb.actions()]
+    assert "Терминал" in tb_texts and ".H" in tb_texts and "★ Закладки" in tb_texts, tb_texts
     print("context menu ok")
 finally:
     # платформа offscreen (тесты) падает при выходе, если в её буфере остались наши данные;

@@ -118,6 +118,35 @@ def _field_icon(color):
     return QIcon(pm)
 
 
+def _toolbar_icon(theme_name: str, kind: str) -> QIcon:
+    """Иконка из темы рабочего стола; нет в теме — своя простая: терминал «>_» или вкладка с «+»."""
+    icon = QIcon.fromTheme(theme_name)
+    if not icon.isNull():
+        return icon
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    ink = QColor("#3C4650")
+    if kind == "terminal":
+        p.setPen(Qt.NoPen)
+        p.setBrush(ink)
+        p.drawRoundedRect(4, 8, 56, 48, 7, 7)
+        p.setPen(QPen(QColor("#FFFFFF"), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline([QPoint(14, 20), QPoint(24, 30), QPoint(14, 40)])
+        p.drawLine(30, 42, 46, 42)
+    else:                                         # вкладка: ярлычок сверху, «+» внутри
+        p.setPen(QPen(ink, 4))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(6, 18, 52, 38, 5, 5)
+        p.drawRoundedRect(6, 8, 24, 14, 4, 4)
+        p.setPen(QPen(QColor("#2E7D32"), 6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(32, 27, 32, 47)
+        p.drawLine(22, 37, 42, 37)
+    p.end()
+    return QIcon(pm)
+
+
 def fmt_bytes(n):
     if n is None:
         return ""
@@ -183,7 +212,7 @@ class CursorDelegate(QStyledItemDelegate):
 
 class PathEdit(QLineEdit):
     """Заголовок панели с путём. Выглядит как надпись; клик (или Ctrl+L) — становится полем:
-    путь выделен, его можно скопировать (Ctrl+C) или поправить и нажать Enter. Esc — отмена."""
+    путь выделен, его можно скопировать (Ctrl+C — в поле ввода это текст) или поправить и нажать Enter. Esc — отмена."""
 
     def __init__(self, panel):
         super().__init__()
@@ -637,8 +666,17 @@ class FilePanel(QFrame):
             if k == Qt.Key_Backtab and ctrl:     # Ctrl+Shift+Tab — предыдущая
                 self.side.step(-1)
                 return True
-            if k == Qt.Key_C and ctrl and not ev.modifiers() & Qt.ShiftModifier:
-                self.window().op_terminal()      # только в списке: в полях ввода Ctrl+C — копирование
+            if ctrl and k in (Qt.Key_C, Qt.Key_X, Qt.Key_V) and not ev.modifiers() & (Qt.ShiftModifier | Qt.AltModifier):
+                # буфер файлов — только в списке: в полях ввода Ctrl+C/X/V — как обычно, с текстом
+                w = self.window()
+                if scheme(self.fs) == "db":
+                    w.statusBar().showMessage("В панели базы данных копирования файлов нет", 4000)
+                elif k == Qt.Key_V:
+                    w.clip_paste(self)
+                elif k == Qt.Key_X and getattr(self.fs, "readonly", False):
+                    w.statusBar().showMessage("Архив открыт только для чтения — можно только копировать (Ctrl+C)", 5000)
+                else:
+                    w.clip_put(self, cut=k == Qt.Key_X)
                 return True
             if k == Qt.Key_Up and ctrl:          # каталог под курсором — в новую вкладку
                 self.window().op_open_in_tab(other_side=bool(ev.modifiers() & Qt.ShiftModifier))
@@ -1217,6 +1255,10 @@ class MainWindow(QMainWindow):
         add(m, "П&равка", self.op_edit, "F4")
         add(m, "&Новый файл…", self.op_new_file, "Shift+F4")
         m.addSeparator()
+        add(m, "Копировать в &буфер", lambda: self.clip_put(self.active, cut=False), "Ctrl+C")
+        add(m, "&Вырезать в буфер", lambda: self.clip_put(self.active, cut=True), "Ctrl+X")
+        add(m, "Вс&тавить из буфера", lambda: self.clip_paste(self.active), "Ctrl+V")
+        m.addSeparator()
         add(m, "&Копировать…", lambda: self.op_transfer(move=False), "F5")
         add(m, "П&еремещение…", lambda: self.op_transfer(move=True), "F6")
         add(m, "Переименов&ать…", self.op_rename, "Shift+F6")
@@ -1227,7 +1269,7 @@ class MainWindow(QMainWindow):
         add(m, "В&ыход", self.close, "Alt+F4")
         mb.addMenu("&Выделение").setEnabled(False)
         m = mb.addMenu("&Команды")
-        add(m, "&Терминал", self.op_terminal, "Ctrl+C")
+        add(m, "&Терминал", self.op_terminal)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
         add(m, "&Закладки…", self.op_bookmarks, "Ctrl+D")
         add(m, "П&оменять панели местами", self.op_swap, "Ctrl+U")
@@ -1265,17 +1307,26 @@ class MainWindow(QMainWindow):
         tb.addAction(st.standardIcon(QStyle.SP_DirHomeIcon), "Домой",
                      lambda: self.active.load(os.path.expanduser("~"), fs=LOCAL))
         tb.addAction(st.standardIcon(QStyle.SP_DriveHDIcon), "Корень", lambda: self.active.load("/"))
+        tb.addAction(_toolbar_icon("utilities-terminal", "terminal"), "Терминал", self.op_terminal).setToolTip(
+            "Терминал в каталоге активной панели (на SFTP — ssh туда же)")
         tb.addSeparator()
-        self.a_hidden = QAction("Скрытые .файлы", self, checkable=True)
+        self.a_hidden = QAction(".H", self, checkable=True)
         self.a_hidden.setShortcut(QKeySequence("Ctrl+H"))
-        self.a_hidden.setToolTip("Показать/скрыть .файлы (Ctrl+H, Ctrl+Enter)")
+        self.a_hidden.setToolTip("Скрытые .файлы: показать/скрыть (Ctrl+H, Ctrl+Enter)")
         self.a_hidden.toggled.connect(self.set_hidden)
         tb.addAction(self.a_hidden)
         tb.addSeparator()
-        a = tb.addAction("Новая вкладка", self.op_new_tab)
+        f = QFont(self.font())
+        f.setBold(True)
+        f.setFamily(QFontDatabase.systemFont(QFontDatabase.FixedFont).family())
+        self.a_hidden.setFont(f)
+        a = tb.addAction(_toolbar_icon("tab-new", "tab"), "Новая вкладка", self.op_new_tab)
         a.setShortcut(QKeySequence("Ctrl+T"))
         a.setToolTip("Новая вкладка (Ctrl+T). Закрыть — Ctrl+W или средней кнопкой, "
                      "переключать — Ctrl+Tab, переименовать — двойной клик")
+        btn = tb.widgetForAction(self.a_hidden)     # «.H» — моноширинным жирным, как значок
+        if btn is not None:
+            btn.setFont(f)
         a = tb.addAction("★ Закладки", self.op_bookmarks)
         a.setShortcut(QKeySequence("Ctrl+D"))
         a.setToolTip("Закладки (Ctrl+D)")

@@ -1,4 +1,4 @@
-"""Сборка команды терминала (Ctrl+C) — локально и для панели на сервере."""
+"""Сборка команды терминала (кнопка «Терминал» на панели инструментов) — локально и для панели на сервере."""
 import os, shlex, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import settings as S
