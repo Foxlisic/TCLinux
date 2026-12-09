@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **5**).
+This document is the complete contract for TCLinux plugins (API version **6**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -101,7 +101,7 @@ The right-click menu puts the cursor on the clicked item first (marks are kept),
 
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
-  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Alt+F4`,
+  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Alt+F5`, `Ctrl+F5`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Alt+F4`,
   `Ctrl+B C D F H L R T U V W X`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
@@ -206,6 +206,47 @@ def compute(path):                      # WORKER THREAD; path — a local direct
 `ctx.kind == "local"` before using `os` / `open()`, otherwise use the `ctx` file helpers.
 Raising `PluginError` shows the message and stops (the file is not opened).
 Use it sparingly: every user expects Enter to "open" a file.
+
+### `api.viewer_command(id, title, run, suffixes=None, key=None)` — **[API 6]** item in the viewer F3
+
+Adds an item to the **«Файл»** menu of the viewer (F3), after the program's own items.
+`run(ctx: ViewerContext)` is called in the UI thread; slow work goes to `ctx.run_bg`.
+`suffixes` — show the item only for files with these suffixes (`[".md", ".markdown"]`), `None` — for
+every file. `key` — optional key inside the viewer; the viewer's own keys (`plugin_api.VIEWER_KEYS`:
+`Esc F10 1 2 3 W Ctrl+= Ctrl+- Ctrl+0 Ctrl+1…5 F7 Ctrl+F F3 Shift+F3 Ctrl+S`) are refused (the item
+stays, without a key, and the plugin manager shows a warning).
+
+`ViewerContext` (`plugin_api.ViewerContext`):
+
+| Attribute / method | Meaning |
+|---|---|
+| `ctx.path` | **local** file the viewer shows (for a file from SFTP or an archive — a temporary copy) |
+| `ctx.source` | what the user opened: `/home/me/a.md`, `sftp://srv/…`, `arc:…#/…` |
+| `ctx.name` | file name of `source` (`"README.md"`) |
+| `ctx.folder` | local directory of `path` — base for relative links and images |
+| `ctx.encoding`, `ctx.mode` | the viewer's encoding (`"utf-8"`…) and view (`"text"`, `"md"`, `"code"`, `"hex"`) |
+| `ctx.text()` | content decoded with that encoding (first 8 MB) |
+| `ctx.ask_save_path(title, name, filter="")` | «Save as» dialog → absolute local path or `None`; the folder is remembered (shared with the viewer's own «Сохранить PDF») |
+| `ctx.run_bg(title, fn, progress=False)` | as `Context.run_bg`, progress window over the viewer |
+| `ctx.status(text, ms=5000)` | message in the viewer's status bar |
+| `ctx.open_external(path)` | open a local file in the system application |
+| `ctx.info / warn / ask`, `ctx.get / set`, `ctx.color`, `ctx.window` | as in `Context` (dialogs — over the viewer) |
+
+Write output files safely: into a temporary file in the same directory, then `os.replace` — a failed
+run must not leave a half-written file in place of a good one. Run external programs with a list of
+arguments (never `shell=True`), put `--` before file names, and kill them on «Отмена».
+
+### `api.settings(run)` — **[API 6]** the plugin's settings window
+
+`run(ctx: SettingsContext)` opens your own modal dialog (parent — `ctx.window`). It is started by the
+**«Настройки…»** button in «Плагины → Управление плагинами» (enabled for the selected plugin that
+registered settings). `SettingsContext` has `get / set` (saved immediately), `color`, `info / warn / ask`
+and `window`. Keep values JSON-serializable; don't store what you can recompute (e.g. a default CSS
+— store `""` and fall back to the default, so it updates with the plugin).
+
+Example — the built-in **Pandoc PDF** (`plugins/pandoc/`): `viewer_command("pdf", "Сохранить как PDF
+(&Pandoc)…", save_pdf, suffixes=MD)` + `settings(configure)`; the work is in `engine.py` (no Qt: finds
+`pandoc` / `xelatex` / `weasyprint`, builds argument lists, runs with cancel and timeout).
 
 ## 6. `ctx` — what a command gets (`plugin_api.Context`)
 
@@ -388,7 +429,7 @@ run the command. Errors at load time are shown in the plugin manager next to the
 ## 12. Checklist before finishing a plugin
 
 - [ ] Folder name = `id`, `plugin.json` is valid JSON with `"api"` = the highest **[API N]** you use
-- [ ] `__init__.py` defines `register(api)` that only calls `api.command(...)`
+- [ ] `__init__.py` defines `register(api)` that only calls `api.command(...)` / `api.archive(...)` / `api.viewer_command(...)` and other `api.*` registrations
 - [ ] Only `plugin_api`, PySide6 and the standard library are imported
 - [ ] Hotkey is not in the reserved list and is not `Alt+letter`
 - [ ] Works on an SFTP panel and inside an archive, or politely says it can't (`if ctx.kind != "local": ctx.status(...)`)

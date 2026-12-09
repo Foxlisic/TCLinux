@@ -1,0 +1,413 @@
+"""Запись в архивы: упаковать (Alt+F5) и дописать в открытый архив (F5). Только zip и tar(.gz/.bz2/.xz),
+только стандартная библиотека (zipfile, tarfile).
+
+Главное правило — данные не теряются:
+- существующий архив НЕ правится на месте. Новый собирается во временный файл рядом
+  (старое содержимое + новое), и только когда он целиком записан и сброшен на диск, подменяет
+  старый одним os.replace. Ошибка, нехватка места, «Отмена» — временный файл удаляется, архив прежний;
+- старые элементы переносятся как есть (имена, права, ссылки, даты) — мы ничего не распаковываем,
+  поэтому «опасные» имена в чужом архиве здесь не опасны и не теряются;
+- совпадение имён — вопрос, как при копировании (заменить / пропустить / все); файл поверх каталога
+  (и наоборот) — ошибка, ничего не меняем;
+- источник прочитался не полностью (файл менялся, обрыв SFTP) — вся операция отменяется:
+  недописанный элемент испортил бы архив;
+- зашифрованные zip не трогаем (переупаковать их без пароля нельзя).
+
+Сюда приходят только локальные пути архива; скачать с сервера / залить обратно — забота вызывающего
+(tclinux.py), так же как для открытия архивов.
+"""
+import errno
+import os
+import posixpath
+import stat as st
+import tarfile
+import tempfile
+import time
+import zipfile
+
+from arcfs import clean_name
+from errors import Cancelled
+import fileops
+from vfs import Entry
+
+CHUNK = 1 << 20
+
+# суффикс -> формат записи; длинные суффиксы проверяются первыми
+FORMATS = {
+    ".zip": "zip",
+    ".tar": "tar",
+    ".tar.gz": "tar:gz", ".tgz": "tar:gz",
+    ".tar.bz2": "tar:bz2", ".tbz2": "tar:bz2", ".tbz": "tar:bz2",
+    ".tar.xz": "tar:xz", ".txz": "tar:xz",
+}
+# для выбора в окне «Упаковать»: подпись, суффикс
+CHOICES = [("ZIP (.zip)", ".zip"), ("tar.gz (.tar.gz)", ".tar.gz"), ("tar.xz (.tar.xz)", ".tar.xz"),
+           ("tar.bz2 (.tar.bz2)", ".tar.bz2"), ("tar (.tar)", ".tar")]
+
+
+def writable_format(name: str):
+    """Имя файла -> формат записи ('zip', 'tar', 'tar:gz'…) или None."""
+    low = name.lower()
+    for suf in sorted(FORMATS, key=len, reverse=True):
+        if low.endswith(suf) and len(low) > len(suf):
+            return FORMATS[suf]
+    return None
+
+
+def strip_suffix(name: str) -> str:
+    low = name.lower()
+    for suf in sorted(FORMATS, key=len, reverse=True):
+        if low.endswith(suf) and len(low) > len(suf):
+            return name[:-len(suf)]
+    return name
+
+
+class _Item:
+    __slots__ = ("fs", "path", "name", "entry")
+
+    def __init__(self, fs, path, name, entry):
+        self.fs, self.path, self.name, self.entry = fs, path, name, entry
+
+
+class Packer:
+    """Собрать архив `target` (локальный путь): старое содержимое (если архив есть) + sources.
+
+    sources — [(fs, путь)]: файлы и каталоги из любой FS (локальная, SFTP, другой архив, список);
+    base — каталог внутри архива, куда класть ('' — в корень). ui — как у fileops (begin/progress/
+    ask_overwrite/end). run() -> список ошибок (пустой — всё хорошо). Cancelled — архив не тронут."""
+
+    def __init__(self, ui, target: str, sources, base: str = "", label: str = ""):
+        self.ui, self.target = ui, target
+        self.fmt = writable_format(target)
+        if not self.fmt:
+            raise fileops.OpError(f"Писать умею только zip и tar (.tar.gz, .tar.bz2, .tar.xz):\n{target}")
+        self.sources = list(sources)
+        self.base = clean_name(base) or "" if base and base.strip("/") else ""
+        self.label = label or target                 # как показывать архив в вопросах
+        self.errors: list[str] = []
+        self.policy = None
+        self.done = self.total = 0
+        self.added = 0
+        self.written = False                         # True — архив подменён новым
+
+    # ---------- план ----------
+    def _plan(self):
+        items = []
+        for fs, path in self.sources:
+            try:
+                e = fs.lstat(path)
+            except OSError as ex:
+                self.errors.append(f"{fs.uri(path)}: {ex.strerror or ex}")
+                continue
+            top = posixpath.basename(posixpath.normpath(path)) or "root"
+            name = clean_name(posixpath.join(self.base, top) if self.base else top)
+            if name is None:
+                self.errors.append(f"{fs.uri(path)}: имя не годится для архива")
+                continue
+            items.append(_Item(fs, path, name, e))
+            if e.is_dir and not e.is_link:
+                for sub in fileops._walk(fs, path):
+                    if len(items) % 200 == 0:
+                        self.ui.progress(f"Собираю список: {len(items)}", 0, 0)
+                    rel = posixpath.relpath(sub.path, path)
+                    n = clean_name(name + "/" + rel)
+                    if n is None:
+                        self.errors.append(f"{fs.uri(sub.path)}: имя не годится для архива")
+                        continue
+                    items.append(_Item(fs, sub.path, n, sub))
+        return items
+
+    def _old_members(self):
+        """{нормализованное имя: (is_dir, size, mtime)} существующего архива."""
+        out = {}
+        if not os.path.exists(self.target):
+            return out
+        if self.fmt == "zip":
+            with zipfile.ZipFile(self.target) as z:
+                for i in z.infolist():
+                    if i.flag_bits & 0x1:
+                        raise fileops.OpError("В архиве есть зашифрованные файлы — дописывать в него не умею "
+                                              "(пересобрать без пароля нельзя).")
+                    n = clean_name(i.filename)
+                    if n:
+                        out[n] = (i.is_dir(), i.file_size, _zip_time(i.date_time))
+        else:
+            with tarfile.open(self.target, "r:*") as t:
+                for m in t:
+                    n = clean_name(m.name)
+                    if n:
+                        out[n] = (m.isdir(), m.size, m.mtime)
+        return out
+
+    def _resolve_conflicts(self, items, old):
+        """Решить совпадения имён. Возвращает (что добавить, какие старые имена выкинуть)."""
+        keep, drop = [], set()
+        old_dirs = {n for n, v in old.items() if v[0]}
+        # родители старых имён — тоже каталоги (в архиве их записи может не быть)
+        for n in old:
+            parts = n.split("/")
+            for i in range(1, len(parts)):
+                old_dirs.add("/".join(parts[:i]))
+        skip_under = None
+        for it in items:
+            if skip_under and (it.name + "/").startswith(skip_under):
+                continue
+            is_dir = it.entry.is_dir and not it.entry.is_link
+            if is_dir:
+                if it.name in old and not old[it.name][0]:
+                    raise fileops.OpError(f"В архиве уже есть файл «{it.name}», а добавляется каталог с тем же "
+                                          "именем — ничего не меняю.")
+                if it.name in old_dirs:
+                    continue                    # каталог уже есть — сольём содержимое, саму запись не дублируем
+                keep.append(it)
+                continue
+            if it.name in old_dirs:
+                raise fileops.OpError(f"В архиве уже есть каталог «{it.name}», а добавляется файл с тем же "
+                                      "именем — ничего не меняю.")
+            if it.name in old:
+                was = old[it.name]
+                ans = self._ask(it, Entry(name=posixpath.basename(it.name), path="/" + it.name,
+                                          mode=st.S_IFREG | 0o644, size=was[1], mtime=was[2], atime=was[2]))
+                if ans in (fileops.SKIP, fileops.SKIP_ALL):
+                    continue
+                drop.add(it.name)
+            keep.append(it)
+        return keep, drop
+
+    def _ask(self, it, old_entry):
+        if self.policy == fileops.OVERWRITE_ALL:
+            return fileops.OVERWRITE
+        if self.policy == fileops.SKIP_ALL:
+            return fileops.SKIP
+        ans = self.ui.ask_overwrite(it.fs.uri(it.path), f"{self.label} → {it.name}", it.entry, old_entry)
+        if ans == fileops.CANCEL:
+            raise Cancelled
+        if ans in (fileops.OVERWRITE_ALL, fileops.SKIP_ALL):
+            self.policy = ans
+        return ans
+
+    # ---------- запуск ----------
+    def run(self) -> list[str]:
+        self.ui.begin("Упаковка", 0)
+        tmp = None
+        try:
+            items = self._plan()
+            if self.target_inside(items):
+                raise fileops.OpError("Нельзя упаковать архив сам в себя.")
+            old = self._old_members()
+            items, drop = self._resolve_conflicts(items, old)
+            if not items:
+                if not self.errors:
+                    self.errors.append("Нечего добавлять — всё пропущено")
+                return self.errors
+            new_bytes = sum(it.entry.size for it in items if it.entry.is_reg and not it.entry.is_link)
+            old_bytes = sum(v[1] for n, v in old.items() if not v[0] and n not in drop)
+            self.total = new_bytes + old_bytes
+            folder = os.path.dirname(os.path.abspath(self.target))
+            fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(self.target) + ".", suffix=".tclinux-tmp",
+                                       dir=folder)
+            os.close(fd)
+            if self.fmt == "zip":
+                self._write_zip(tmp, items, drop)
+            else:
+                self._write_tar(tmp, items, drop)
+            with open(tmp, "rb+") as f:            # сначала на диск, потом подмена
+                os.fsync(f.fileno())
+            try:
+                mode = st.S_IMODE(os.stat(self.target).st_mode)
+            except FileNotFoundError:
+                um = os.umask(0)
+                os.umask(um)
+                mode = 0o666 & ~um
+            os.chmod(tmp, mode)
+            os.replace(tmp, self.target)
+            tmp = None
+            self.added, self.written = len(items), True
+        except Cancelled:
+            self.errors.append("Операция прервана — архив не изменён")
+        except fileops.OpError as e:
+            self.errors.append(str(e))
+        except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError) as e:
+            self.errors.append(f"{self.label}: {getattr(e, 'strerror', None) or e} — архив не изменён")
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            self.ui.end()
+        return self.errors
+
+    def target_inside(self, items):
+        real = os.path.realpath(self.target)
+        for it in items:
+            if it.fs.local and it.entry.is_reg and os.path.realpath(it.path) == real:
+                return True
+        return False
+
+    def _tick(self, label, n=0):
+        self.done += n
+        self.ui.progress(label, self.done, self.total)
+
+    def _open_src(self, it):
+        """Открыть источник до записи заголовка: не открылся — пропускаем с ошибкой, архив цел."""
+        try:
+            return it.fs.open_read(it.path)
+        except OSError as e:
+            self.errors.append(f"{it.fs.uri(it.path)}: {e.strerror or e} — не добавлен")
+            return None
+
+    # ---------- zip ----------
+    def _write_zip(self, tmp, items, drop):
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as out:
+            if os.path.exists(self.target):
+                with zipfile.ZipFile(self.target) as old:
+                    for i in old.infolist():
+                        if clean_name(i.filename) in drop:
+                            continue
+                        ni = _copy_zipinfo(i)
+                        if i.is_dir():
+                            out.writestr(ni, b"")
+                            continue
+                        with old.open(i) as src, out.open(ni, "w", force_zip64=i.file_size >= zipfile.ZIP64_LIMIT) as dst:
+                            self._copy(src, dst, i.filename)
+            for it in items:
+                e = it.entry
+                zi = zipfile.ZipInfo(it.name + ("/" if e.is_dir and not e.is_link else ""),
+                                     _zip_date(e.mtime))
+                zi.create_system = 3                     # unix: права в external_attr
+                if e.is_link:
+                    try:
+                        target = it.fs.readlink(it.path)
+                    except OSError as ex:
+                        self.errors.append(f"{it.fs.uri(it.path)}: {ex.strerror or ex} — не добавлен")
+                        continue
+                    zi.external_attr = (st.S_IFLNK | 0o777) << 16
+                    out.writestr(zi, target.encode("utf-8", "surrogateescape"))
+                elif e.is_dir:
+                    zi.external_attr = ((st.S_IFDIR | st.S_IMODE(e.mode or 0o755)) << 16) | 0x10
+                    out.writestr(zi, b"")
+                elif e.is_reg:
+                    zi.external_attr = (st.S_IFREG | st.S_IMODE(e.mode or 0o644)) << 16
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    src = self._open_src(it)
+                    if src is None:
+                        continue
+                    with src, out.open(zi, "w", force_zip64=e.size >= zipfile.ZIP64_LIMIT) as dst:
+                        got = self._copy(src, dst, it.name)
+                    if got != e.size:
+                        raise OSError(errno.EIO, f"«{it.name}» изменился во время упаковки "
+                                                 f"({e.size} → {got} байт)")
+                else:
+                    self.errors.append(f"{it.fs.uri(it.path)}: не файл и не каталог (устройство, сокет) — пропущен")
+
+    # ---------- tar ----------
+    def _write_tar(self, tmp, items, drop):
+        comp = self.fmt.partition(":")[2]
+        with tarfile.open(tmp, "w:" + comp if comp else "w", format=tarfile.PAX_FORMAT) as out:
+            if os.path.exists(self.target):
+                with tarfile.open(self.target, "r:*") as old:
+                    for m in old:
+                        if clean_name(m.name) in drop and not m.isdir():
+                            continue
+                        if m.isreg():
+                            src = old.extractfile(m)         # дырки sparse разворачиваются здесь
+                            out.addfile(_unsparse(m) if m.issparse() else m, _Counting(src, self, m.name))
+                        else:
+                            out.addfile(m)       # каталоги, ссылки, устройства — как были
+            for it in items:
+                e = it.entry
+                ti = tarfile.TarInfo(it.name)
+                ti.mtime = int(e.mtime or time.time())
+                ti.uname = ti.gname = ""
+                if e.is_link:
+                    try:
+                        ti.linkname = it.fs.readlink(it.path)
+                    except OSError as ex:
+                        self.errors.append(f"{it.fs.uri(it.path)}: {ex.strerror or ex} — не добавлен")
+                        continue
+                    ti.type, ti.mode = tarfile.SYMTYPE, 0o777
+                    out.addfile(ti)
+                elif e.is_dir:
+                    ti.type, ti.mode = tarfile.DIRTYPE, st.S_IMODE(e.mode or 0o755)
+                    out.addfile(ti)
+                elif e.is_reg:
+                    ti.type, ti.mode, ti.size = tarfile.REGTYPE, st.S_IMODE(e.mode or 0o644), e.size
+                    src = self._open_src(it)
+                    if src is None:
+                        continue
+                    with src:
+                        # tarfile сам проверит: короче заявленного — ошибка (вся операция отменится)
+                        out.addfile(ti, _Counting(src, self, it.name))
+                else:
+                    self.errors.append(f"{it.fs.uri(it.path)}: не файл и не каталог (устройство, сокет) — пропущен")
+
+    def _copy(self, src, dst, label):
+        n = 0
+        while True:
+            buf = src.read(CHUNK)
+            if not buf:
+                return n
+            dst.write(buf)
+            n += len(buf)
+            self._tick(label, len(buf))
+
+
+class _Counting:
+    """Поток-обёртка для tarfile.addfile: прогресс и «Отмена» между блоками."""
+
+    def __init__(self, raw, packer, label):
+        self.raw, self.p, self.label = raw, packer, label
+
+    def read(self, n=-1):
+        buf = self.raw.read(n if n and n > 0 else CHUNK)
+        if buf:
+            self.p._tick(self.label, len(buf))
+        return buf
+
+
+def _unsparse(m):
+    c = tarfile.TarInfo(m.name)
+    for a in ("size", "mtime", "mode", "uid", "gid", "uname", "gname"):
+        setattr(c, a, getattr(m, a))
+    c.pax_headers = {k: v for k, v in m.pax_headers.items() if not k.startswith("GNU.sparse")}
+    c.type = tarfile.REGTYPE
+    return c
+
+
+def _copy_zipinfo(i):
+    n = zipfile.ZipInfo(i.filename, i.date_time)
+    for a in ("compress_type", "comment", "extra", "create_system", "external_attr", "internal_attr",
+              "flag_bits"):
+        setattr(n, a, getattr(i, a))
+    n.flag_bits &= 0x800                                 # оставляем только «имя в UTF-8»
+    if n.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        n.compress_type = zipfile.ZIP_DEFLATED
+    n.extra = _strip_zip64(i.extra)
+    return n
+
+
+def _strip_zip64(extra: bytes) -> bytes:
+    """Убрать из extra старое поле zip64 (0x0001) — zipfile допишет своё, иначе будет два."""
+    out, i = b"", 0
+    while i + 4 <= len(extra):
+        tag = int.from_bytes(extra[i:i + 2], "little")
+        ln = int.from_bytes(extra[i + 2:i + 4], "little")
+        if tag != 0x0001:
+            out += extra[i:i + 4 + ln]
+        i += 4 + ln
+    return out
+
+
+def _zip_date(mtime):
+    t = time.localtime(mtime or time.time())
+    if t.tm_year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return t[:6]
+
+
+def _zip_time(dt):
+    try:
+        return time.mktime(tuple(dt) + (0, 0, -1))
+    except (OverflowError, ValueError):
+        return 0

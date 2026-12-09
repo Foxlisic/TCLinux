@@ -13,7 +13,8 @@ API history: 1 — commands, Context. 2 — archives as folders (api.archive), �
 (api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). 3 — marks on panel items and
 a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True). 4 — commands
 in an own top-level menu (menu=), in the right-click menu (context=, visible=), status colors in
-ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=).
+ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=). 6 — items in the «Файл» menu of the
+viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (api.settings).
 Plugins written for older versions still load.
 """
 import posixpath
@@ -22,15 +23,20 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 5
+API_VERSION = 6
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
-    "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Alt+F7", "Ctrl+F7", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
+    "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Alt+F5", "Ctrl+F5", "Alt+F7", "Ctrl+F7", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
     "Ctrl+B", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
     "Ctrl+T", "Ctrl+U", "Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Up", "Ctrl+Shift+Up",
     "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Backspace", "Insert", "Delete",
     "Shift+Delete", "Space", "Esc",
+}
+# [API 6] keys of the viewer F3 — a viewer_command cannot take them
+VIEWER_KEYS = {
+    "Esc", "F10", "1", "2", "3", "W", "Ctrl+=", "Ctrl++", "Ctrl+-", "Ctrl+0", "Ctrl+1", "Ctrl+2", "Ctrl+3",
+    "Ctrl+4", "Ctrl+5", "F7", "Ctrl+F", "F3", "Shift+F3", "Ctrl+S",
 }
 READ_LIMIT = 4 << 20                      # read_text: not more than 4 MB
 
@@ -124,6 +130,11 @@ class Command:
         self.toolbar, self.icon, self.tooltip = toolbar, icon, tooltip
 
 
+class ViewerCommand:
+    def __init__(self, plugin_id, cid, title, fn, suffixes, key):
+        self.plugin_id, self.id, self.title, self.fn, self.suffixes, self.key = plugin_id, cid, title, fn, suffixes, key
+
+
 class PluginAPI:
     """Passed to register(api). Only registration happens here; work happens in command handlers."""
 
@@ -136,6 +147,8 @@ class PluginAPI:
         self.archives: list[ArchiveFormat] = []
         self.open_hooks: list[OpenHook] = []
         self.status_providers: list[StatusProvider] = []
+        self.viewer_commands: list[ViewerCommand] = []
+        self.settings_fn = None
         self._store = store
 
     def command(self, id: str, title: str, run, key: str | None = None, where: str = "files",
@@ -216,6 +229,26 @@ class PluginAPI:
         if not callable(compute):
             raise TypeError("compute must be callable")
         self.status_providers.append(StatusProvider(self.plugin_id, compute))
+
+    def viewer_command(self, id: str, title: str, run, suffixes=None, key: str | None = None):
+        """[API 6] An item in the «Файл» menu of the viewer (F3).
+
+        run      — function run(ctx: ViewerContext) -> None (UI thread; slow work — ctx.run_bg)
+        suffixes — show it only for files with these suffixes ([".md", ".markdown"]); None — always
+        key      — optional key inside the viewer; the viewer's own keys (VIEWER_KEYS) are refused
+        """
+        if not callable(run):
+            raise TypeError("run must be callable")
+        self.viewer_commands.append(ViewerCommand(self.plugin_id, id, title, run,
+                                                  _suffixes(suffixes, "viewer_command") if suffixes else None,
+                                                  key))
+
+    def settings(self, run):
+        """[API 6] The plugin has its own settings window: run(ctx: SettingsContext) -> None.
+        Opened by the «Настройки…» button in «Плагины → Управление плагинами»."""
+        if not callable(run):
+            raise TypeError("run must be callable")
+        self.settings_fn = run
 
     # settings of the plugin (JSON-serializable values), kept in the TCLinux config
     def get(self, name, default=None):
@@ -347,6 +380,80 @@ class Context:
         """Value must be JSON-serializable. Saved immediately."""
         self._store[name] = value
         self._save()
+
+
+class SettingsContext:
+    """[API 6] What api.settings(run) gets: plugin settings and a parent for your dialog."""
+
+    def __init__(self, host, store: dict, save, window=None):
+        self._h, self._store, self._save = host, store, save
+        self.window = window or host.window           # parent for your own dialogs (QWidget)
+
+    def get(self, name, default=None):
+        return self._store.get(name, default)
+
+    def set(self, name, value):
+        """Value must be JSON-serializable. Saved immediately."""
+        self._store[name] = value
+        self._save()
+
+    def color(self, name: str) -> str:
+        if name not in COLORS and name not in STATUS_TAGS:
+            raise ValueError(f"color: one of {', '.join(COLORS + tuple(STATUS_TAGS))}")
+        return self._h.color(name)
+
+    def info(self, text: str):
+        self._h.message("info", text, self.window)
+
+    def warn(self, text: str):
+        self._h.message("warn", text, self.window)
+
+    def ask(self, text: str) -> bool:
+        return self._h.message("ask", text, self.window)
+
+
+class ViewerContext(SettingsContext):
+    """[API 6] What a viewer_command gets: the file shown in the viewer F3.
+
+    path     — LOCAL file the viewer shows (for a file from SFTP / an archive — a temporary copy)
+    source   — what the user opened: local path, "sftp://srv/…", "arc:…#/…"
+    name     — file name of source ("README.md")
+    folder   — local directory for relative links and images (directory of path)
+    encoding — encoding chosen in the viewer ("utf-8", "cp1251", …)
+    mode     — current view: "text", "md", "code", "hex"
+    window   — the viewer window: parent for your dialogs
+    """
+
+    def __init__(self, host, store, save, viewer):
+        super().__init__(host, store, save, viewer)
+        self._v = viewer
+        self.path: str = viewer.path
+        self.source: str = viewer.source
+        self.name: str = posixpath.basename(viewer.source.rstrip("/")) or posixpath.basename(viewer.path)
+        self.folder: str = posixpath.dirname(viewer.path)
+        self.encoding: str = viewer.encoding
+        self.mode: str = viewer.mode
+
+    def text(self) -> str:
+        """Content decoded with the viewer's encoding (first 8 MB)."""
+        return self._v.decoded_text()
+
+    def ask_save_path(self, title: str, name: str, filter: str = "") -> str | None:
+        """«Save as» dialog; the folder is remembered (shared with the viewer's own «Сохранить PDF»).
+        Returns an absolute local path or None (cancelled)."""
+        return self._v.ask_save_path(title, name, filter)
+
+    def run_bg(self, title: str, fn, progress: bool = False):
+        """Like Context.run_bg: slow work in a background thread with a progress window."""
+        return self._h.run_bg(title, fn, progress, self.window)
+
+    def status(self, text: str, ms: int = 5000):
+        """Message in the viewer's status bar."""
+        self._v.statusBar().showMessage(text, ms)
+
+    def open_external(self, path: str):
+        """Open a local file in the system's default application (a PDF you just made, …)."""
+        self._h.open_external(path)
 
 
 def shell_join(args) -> str:

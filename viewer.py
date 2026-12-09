@@ -7,16 +7,18 @@
 import mmap
 import os
 import stat
+import tempfile
 
-from PySide6.QtCore import QEvent, Qt, QUrl
+from PySide6.QtCore import QEvent, QMarginsF, Qt, QUrl
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase,
-                           QGuiApplication, QKeySequence, QPainter, QPalette, QSyntaxHighlighter,
-                           QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
-                           QTextFrameFormat)
-from PySide6.QtWidgets import (QAbstractScrollArea, QInputDialog, QMainWindow,
+                           QGuiApplication, QKeySequence, QPageLayout, QPageSize, QPainter, QPalette,
+                           QPdfWriter, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
+                           QTextFormat, QTextFrameFormat)
+from PySide6.QtWidgets import (QAbstractScrollArea, QFileDialog, QInputDialog, QMainWindow, QMessageBox,
                                QPlainTextEdit, QStackedWidget, QTextBrowser)
 
 import syntax
+import theme
 from theme import C
 
 TEXT_LIMIT = 8 << 20
@@ -209,10 +211,15 @@ class HexView(QAbstractScrollArea):
 
 
 class ViewerWindow(QMainWindow):
+    # главное окно ставит себя сюда: настройки (куда сохраняли PDF) и пункты плагинов в меню «Файл»
+    host = None
+    PDF_FONT_SIZE = 11                    # pt — размер текста в PDF (на экране — свой, Ctrl+колесо)
+
     def __init__(self, path: str, parent=None, font=None, title=None, on_font_size=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.path = path
+        self.source = title or path               # что показываем: локальный путь или адрес на сервере
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(0, "это не обычный файл")
@@ -315,6 +322,15 @@ class ViewerWindow(QMainWindow):
     def _build_menu(self):
         mb = self.menuBar()
         m = mb.addMenu("&Файл")
+        self.a_pdf = self._act(m, "&Сохранить PDF…", ["Ctrl+S"], self.save_pdf)
+        hook = getattr(self.host, "viewer_menu", None)
+        if hook:                                  # пункты плагинов (API 6)
+            try:
+                hook(self, m)
+            except Exception:                     # noqa: BLE001 — меню без плагинов лучше, чем без окна
+                import traceback
+                traceback.print_exc()
+        m.addSeparator()
         self._act(m, "Закрыть", ["Esc", "F10"], self.close)
 
         m = mb.addMenu("&Вид")
@@ -378,6 +394,7 @@ class ViewerWindow(QMainWindow):
         else:
             self.stack.setCurrentWidget(self.hexv)
             self.a_hex.setChecked(True)
+        self.a_pdf.setEnabled(mode == "md")
         self.stack.currentWidget().setFocus()
         self._status()
 
@@ -396,14 +413,14 @@ class ViewerWindow(QMainWindow):
         self._shade_code()
         self.md_loaded_as = self.encoding
 
-    def _shade_code(self):
+    def _shade_code(self, doc=None):
         """Qt рендерит `код` и ```блоки``` моноширинным шрифтом, но без фона и отступов. Добавляем:
         - блок кода (подряд идущие строки — у Qt это отдельные абзацы) переносим в рамку QTextFrame
           с фоном и внутренним отступом; если у ``` указан язык — красим pygments;
         - `инлайн-коду` — серую подложку и по тонкому пробелу (U+2009) с той же подложкой по краям:
           у символов нет padding, а так текст не прилипает к краю фона. При копировании они убираются.
         Сначала собираем диапазоны, потом правим с конца документа: вставка сдвигает позиции дальше."""
-        doc = self.md.document()
+        doc = doc or self.md.document()
         groups, spans = [], []                  # groups: [первый, последний блок, язык]
         b = doc.begin()
         while b.isValid():
@@ -519,6 +536,61 @@ class ViewerWindow(QMainWindow):
         else:
             self._status(f"ссылка не найдена: {target}")
 
+    # ---------- Файл → Сохранить PDF (средствами Qt, без внешних программ) ----------
+    def decoded_text(self) -> str:
+        return bytes(self.map[:TEXT_LIMIT]).decode(self.encoding, errors="replace")
+
+    def ask_save_path(self, title, name, filt=""):
+        """Диалог «Сохранить как»; папка запоминается (общая для PDF ядра и плагинов)."""
+        h = self.host
+        folder = (h.settings.get("save_dir") if h else "") or ""
+        if not os.path.isdir(folder):
+            # локальный файл — рядом с ним; копия с сервера / текст плагина (есть title) — домой
+            folder = os.path.dirname(os.path.abspath(self.path)) if self.source == self.path \
+                else os.path.expanduser("~")
+        path, _ = QFileDialog.getSaveFileName(self, title, os.path.join(folder, name), filt)
+        if path and h:
+            h.settings["save_dir"] = os.path.dirname(path)
+            h.save_settings()
+        return path or None
+
+    def pdf_name(self):
+        base = os.path.basename(self.source.rstrip("/")) or "document"
+        return os.path.splitext(base)[0] + ".pdf"
+
+    def save_pdf(self):
+        if self.mode != "md":
+            self._status("PDF — из вида Markdown (2)")
+            return
+        path = self.ask_save_path("Сохранить PDF", self.pdf_name(), "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            write_pdf(self.print_document(), path, os.path.basename(self.source))
+        except OSError as e:
+            QMessageBox.warning(self, "Сохранить PDF", f"Не удалось записать:\n{path}\n\n{e.strerror or e}")
+            return
+        self._status(f"PDF сохранён: {path}")
+
+    def print_document(self) -> QTextDocument:
+        """Markdown, сверстанный заново для бумаги: светлые подложки и подсветка (даже в тёмной теме),
+        текст PDF_FONT_SIZE pt, картинки — относительно файла."""
+        with theme.light_colors():
+            b = MdBrowser()                       # картинки грузит QTextBrowser.loadResource — нужен он
+            b.document().setBaseUrl(self.md.document().baseUrl())
+            f = QFont(self.md.font())
+            f.setPointSize(self.PDF_FONT_SIZE)
+            b.document().setDefaultFont(f)
+            b.setMarkdown(self.decoded_text())
+            self._shade_code(b.document())
+            _wrap_code(b.document())
+        doc = b.document()
+        doc.setParent(None)                       # документ живёт дольше временного виджета
+        b.deleteLater()
+        return doc
+
     def set_encoding(self, enc):
         self.encoding = enc
         self.enc_actions[enc].setChecked(True)
@@ -600,3 +672,49 @@ class ViewerWindow(QMainWindow):
             self.map.close()
         self.f.close()
         super().closeEvent(e)
+
+
+def _wrap_code(doc):
+    """На бумаге нет горизонтальной прокрутки: длинные строки кода переносим, а не обрезаем."""
+    cur = QTextCursor(doc)
+    b = doc.begin()
+    while b.isValid():
+        f = b.blockFormat()
+        if f.nonBreakableLines():
+            f.setNonBreakableLines(False)
+            cur.setPosition(b.position())
+            cur.setBlockFormat(f)
+        b = b.next()
+
+
+def write_pdf(doc: QTextDocument, path: str, title: str = ""):
+    """QTextDocument -> PDF (A4, поля 15 мм). Пишем во временный файл рядом и подменяем:
+    не дописанный PDF не затрёт прежний."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".tclinux-", suffix=".pdf", dir=folder)
+    os.close(fd)
+    try:
+        w = QPdfWriter(tmp)
+        w.setPageSize(QPageSize(QPageSize.A4))
+        w.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout.Millimeter)
+        w.setTitle(title)
+        w.setCreator("TCLinux")
+        doc.print_(w)
+        del w                                     # файл дописывается при уничтожении
+        if os.path.getsize(tmp) == 0:
+            raise OSError(0, "Qt не смог записать PDF")
+        os.chmod(tmp, 0o666 & ~_umask())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _umask():
+    m = os.umask(0)
+    os.umask(m)
+    return m

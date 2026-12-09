@@ -228,10 +228,15 @@ try:
     assert open(os.path.join(out_dir, "hello.txt"), "rb").read() == b"hi\n"
     assert open(os.path.join(out_dir, "sub", "big.bin"), "rb").read() == big
     assert os.stat(os.path.join(out_dir, "hello.txt")).st_mode & 0o7777 == 0o755    # без setuid
-    # класть в архив нельзя
-    pnl.marked = {"/src/hello.txt"}
-    w.op_transfer(move=False, target="arc:" + path("work", "a.tar.gz") + "#/src")
-    assert "только для чтения" in warned[-1]
+    # F5 в архив (1.11) — дописывается; архив переоткрывается, панель на том же месте
+    n_warn = len(warned)
+    open(os.path.join(out_dir, "added.txt"), "w").write("add")
+    w.op_transfer(move=False, target="arc:" + path("work", "a.tar.gz") + "#/src")   # сам в себя — замена
+    w.lside.current().marked = set()
+    pnl = w.lside.current() if isinstance(w.lside.current().fs, ArchiveFS) else pnl
+    assert len(warned) == n_warn, warned[n_warn:]
+    with tarfile.open(path("work", "a.tar.gz")) as t:
+        assert t.extractfile("src/hello.txt").read() == b"hi\n"
     # «..» до корня архива и наружу — курсор на архиве
     pnl.go_up(); pnl.go_up()
     assert pnl.fs is LOCAL and pnl.path == work and pnl.tree.currentItem().text(0).startswith("a.tar")

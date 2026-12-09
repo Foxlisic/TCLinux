@@ -102,7 +102,7 @@ Section: utils
 Priority: optional
 Depends: python3 (>= 3.10), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets
 Recommends: python3-pygments, python3-paramiko, python3-keyring, qt6-svg-plugins, libglib2.0-bin
-Suggests: python3-pymysql, python3-psycopg
+Suggests: python3-pymysql, python3-psycopg, pandoc, texlive-xetex, texlive-lang-cyrillic, weasyprint, python3-markdown
 Description: Two-panel file manager in the spirit of Total Commander
  TCLinux (PySide6/Qt6): local files and SFTP in the same panels, tabs and
  bookmarks, viewer with markdown and syntax highlighting, read-only-by-default

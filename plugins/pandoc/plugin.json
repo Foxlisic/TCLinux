@@ -1,0 +1,8 @@
+{
+  "id": "pandoc",
+  "name": "Pandoc PDF",
+  "version": "1.0.0",
+  "api": 6,
+  "description": "Markdown → PDF из просмотра F3 (Файл → Сохранить как PDF): pandoc (LaTeX) или weasyprint со своим CSS",
+  "author": "TCLinux"
+}

@@ -35,6 +35,7 @@ from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
 import arcfs
+import arcwrite
 import listfs
 import plugin_api
 import menukeys
@@ -1161,6 +1162,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self.plugins = plugins.PluginManager(self, self.plugins_menu)
         self.plugins.load_all()
+        ViewerWindow.host = self                   # F3: куда сохраняли PDF, пункты плагинов в «Файл»
 
         self.active = None
         self.a_hidden.blockSignals(True)   # панели загрузятся сразу с нужным режимом
@@ -1224,6 +1226,8 @@ class MainWindow(QMainWindow):
         self._shortcut("Ctrl+R", lambda: self.active.reload())
         self._shortcut("Alt+F7", self.op_search)
         self._shortcut("Ctrl+F7", self.op_search)   # Alt+F7 часто занят рабочим столом («переместить окно»)
+        self._shortcut("Alt+F5", self.op_pack)
+        self._shortcut("Ctrl+F5", self.op_pack)     # Alt+F5 в GNOME — «восстановить размер окна»
         self._shortcut("Shift+Return", self.op_open_external)
         self._shortcut("Shift+Enter", self.op_open_external)
 
@@ -1272,6 +1276,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         add(m, "&Копировать…", lambda: self.op_transfer(move=False), "F5")
         add(m, "П&еремещение…", lambda: self.op_transfer(move=True), "F6")
+        add(m, "У&паковать…", self.op_pack, "Alt+F5")
         add(m, "Переименов&ать…", self.op_rename, "Shift+F6")
         add(m, "Создать &каталог…", self.op_mkdir, "F7")
         add(m, "&Удалить в корзину…", self.op_delete, "F8")
@@ -1393,6 +1398,10 @@ class MainWindow(QMainWindow):
     # ---------- настройки ----------
     def panel_font(self) -> QFont:
         return QFont(self.settings["panel_font"], self.settings["panel_font_size"])
+
+    def viewer_menu(self, viewer, menu):
+        """Пункты плагинов (API 6) в меню «Файл» просмотрщика."""
+        self.plugins.viewer_menu(viewer, menu)
 
     def viewer_font(self) -> QFont:
         s = self.settings
@@ -1774,9 +1783,10 @@ class MainWindow(QMainWindow):
                 a = m.addAction("&Вырезать", lambda: self.clip_put(panel, cut=True))
                 a.setEnabled(not ro)
             a = m.addAction("Вст&авить", lambda: self.clip_paste(panel))
-            a.setEnabled(not ro and self.clip_get() is not None)
+            a.setEnabled((not ro or self.archive_writable(panel.fs)) and self.clip_get() is not None)
             m.addSeparator()
             if on_file:
+                m.addAction("У&паковать…\tAlt+F5", self.op_pack)
                 a = m.addAction("&Переименовать…\tShift+F6", self.op_rename)
                 a.setEnabled(not ro)
                 a = m.addAction("&Удалить…\tF8", self.op_delete)
@@ -1839,6 +1849,13 @@ class MainWindow(QMainWindow):
         got = self.clip_get()
         if got is None:
             self.statusBar().showMessage("В буфере нет файлов", 4000)
+            return
+        if isinstance(panel.fs, ArchiveFS) and scheme(panel.fs) == "arc":
+            src_fs, paths, _cut = got                  # в архив — всегда копия
+            t = self.archive_target(panel.fs, panel.path)
+            if t:
+                self.after_op(self.pack_into(src_fs, paths, *t))
+                self.set_active(panel)
             return
         if scheme(panel.fs) == "db" or getattr(panel.fs, "readonly", False):
             self.statusBar().showMessage("Сюда вставлять нельзя: только чтение", 5000)
@@ -1965,6 +1982,152 @@ class MainWindow(QMainWindow):
         afs.local_copy = local_copy
         REGISTRY.add(afs.prefix, afs)
         return afs
+
+    # ---------- запись в архивы: Alt+F5 и F5 в открытый архив ----------
+    def archive_target(self, fs, path):
+        """Панель внутри архива -> (FS, где лежит архив, путь архива, каталог внутри) или None + сообщение."""
+        if scheme(fs) == "list":
+            self.statusBar().showMessage("В список файлов класть нельзя — это не папка, а перечень", 6000)
+            return None
+        outer_fs, outer = fs.outer_fs, fs.outer_path
+        if isinstance(outer_fs, ArchiveFS):
+            QMessageBox.warning(self, "TCLinux", "Это архив внутри другого архива — дописывать в него не умею.\n"
+                                "Скопируй его наружу (F5), дополни и положи обратно.")
+            return None
+        if not arcwrite.writable_format(posixpath.basename(outer)):
+            QMessageBox.warning(self, "TCLinux", f"«{posixpath.basename(outer)}» — только для чтения: дописывать "
+                                "умею в zip и tar (.tar.gz, .tar.bz2, .tar.xz).")
+            return None
+        return outer_fs, outer, posixpath.normpath(path).strip("/")
+
+    @staticmethod
+    def archive_writable(fs):
+        """В эту панель-архив можно дописывать (zip/tar, не вложенный)."""
+        return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
+                and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
+
+    def pack_into(self, src_fs, sources, arc_fs, arc_path, base=""):
+        """Упаковать sources (из src_fs) в архив arc_fs:arc_path (каталог base внутри).
+        Архив на сервере — скачиваем, собираем рядом, заливаем атомарно. -> список ошибок."""
+        if scheme(arc_fs) == "db" or isinstance(arc_fs, ArchiveFS):
+            return ["Архив должен лежать на диске или на сервере (не внутри другого архива)."]
+        label = arc_fs.uri(arc_path)
+        srcs = [(src_fs if scheme(src_fs) != "list" else LOCAL, p) for p in sources]
+
+        def work(ui):
+            if arc_fs.local:
+                return arcwrite.Packer(ui, arc_path, srcs, base, label).run()
+            # своё имя: не путать с копией, через которую архив открыт в панели
+            t = self.temp_path(arc_fs, arc_path)
+            local = os.path.join(os.path.dirname(t), "pack-" + os.path.basename(t))   # суффикс — формат
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            mode = None
+            try:
+                try:
+                    mode = fileops.download(ui, arc_fs, arc_path, local).mode
+                except FileNotFoundError:
+                    pass                               # архива ещё нет — создадим
+                packer = arcwrite.Packer(ui, local, srcs, base, label)
+                errs = packer.run()
+                if packer.written:
+                    fileops.upload_replace(ui, local, arc_fs, arc_path, mode)
+                return errs
+            finally:
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
+
+        try:
+            errors = self.bg("Упаковка", work)
+        except fileops.Cancelled:
+            errors = ["Операция прервана — архив не изменён"]
+        except OSError as e:
+            errors = [f"{label}: {e.strerror or e}"]
+        self.remount_archive(arc_fs, arc_path)
+        return errors
+
+    def remount_archive(self, fs, path):
+        """Архив переписан — открытые в панелях копии устарели: переоткрыть, панели вернуть на место."""
+        old = REGISTRY.find("arc:" + fs.uri(path) + "#")
+        if not isinstance(old, ArchiveFS):
+            return
+        affected = [(p, p.path if p.fs is old else "/") for p in self.all_panels()
+                    if isinstance(p.fs, ArchiveFS) and old in p.fs.chain()]
+        clip = getattr(self, "file_clip", None)
+        if clip and isinstance(clip["fs"], ArchiveFS) and old in clip["fs"].chain():
+            self.file_clip = None                      # в буфере — файлы из старой версии архива
+        for f in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS) and old in f.chain()]:
+            REGISTRY.remove(f)
+            f.close()
+            if f.local_copy:
+                try:
+                    os.unlink(f.local_copy)
+                except OSError:
+                    pass
+        new = None
+        fmt = self.plugins.archive_format(posixpath.basename(path))
+        if affected and fmt:
+            new = self.mount_archive(fs, path, fmt)
+        for p, inner in affected:
+            if new is None:
+                p.load(posixpath.dirname(path), fs=fs, select=posixpath.basename(path))
+                continue
+            try:
+                ok = new.isdir(inner)
+            except OSError:
+                ok = False
+            p.load(inner if ok else "/", fs=new)
+
+    def op_pack(self):
+        if not self.files_only("Упаковка", write=False):
+            return
+        a = self.active
+        src = a.selected_paths()
+        if not src:
+            return
+        o = self.other()
+        if scheme(o.fs) == "db" or isinstance(o.fs, ArchiveFS):
+            folder = a.fs.uri(a.path) if not isinstance(a.fs, ArchiveFS) else a.fs.root_fs().uri(
+                posixpath.dirname(a.fs.chain()[1].outer_path))
+        else:
+            folder = o.uri()
+        from pack_dialog import PackDialog, default_name
+        dlg = PackDialog(self, self.describe(src), folder, default_name(src, a.path),
+                         self.settings.get("pack_format", ".zip"))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        target = dlg.value()
+        self.settings["pack_format"] = dlg.fmt.currentData()
+        self.save_settings()
+        if not target:
+            return
+        try:
+            fs, path = REGISTRY.parse(target, a.fs, a.path)
+        except LocationError as e:
+            QMessageBox.warning(self, "Упаковать", str(e))
+            return
+        base = ""
+        if isinstance(fs, ArchiveFS):                  # адрес внутри открытого архива — дописать туда
+            t = self.archive_target(fs, path)
+            if not t:
+                return
+            fs, path, base = t
+        suffix = dlg.fmt.currentData()
+        if fs.isdir(path):                             # указали каталог — архив с именем по умолчанию внутри
+            path = posixpath.join(path, default_name(src, a.path) + suffix)
+        elif not arcwrite.writable_format(posixpath.basename(path)):
+            path += suffix                             # без расширения — допишем выбранное
+        if not fs.isdir(posixpath.dirname(path)):
+            QMessageBox.warning(self, "Упаковать", f"Каталог не существует:\n{fs.uri(posixpath.dirname(path))}")
+            return
+        errors = self.pack_into(a.fs, src, fs, path, base)
+        self.after_op(errors)
+        if not errors:
+            self.statusBar().showMessage(f"Упаковано в {fs.uri(path)}", 6000)
+        for p in self.all_panels():                    # курсор на архив, если его каталог открыт
+            if p.fs is fs and p.path == posixpath.dirname(path):
+                p.load(p.path, select=posixpath.basename(path))
 
     # ---------- списки файлов (.list.csv и «поиск — в панель») ----------
     def open_list(self, panel, path):
@@ -2642,8 +2805,20 @@ class MainWindow(QMainWindow):
         if scheme(dst_fs) == "db":
             QMessageBox.warning(self, "TCLinux", "Копировать файлы в базу данных нельзя.")
             return
+        if isinstance(dst_fs, ArchiveFS):
+            if move:
+                QMessageBox.warning(self, "TCLinux", "В архив — только копированием (F5): перемещение удалило бы "
+                                    "исходные файлы, а архив — не то место, где их стоит держать единственной копией.")
+                return
+            if any(posixpath.basename(s.rstrip("/")) != posixpath.basename(d) for s, d in pairs):
+                QMessageBox.warning(self, "TCLinux", "В архив — только в каталог, без переименования.")
+                return
+            t = self.archive_target(dst_fs, posixpath.dirname(pairs[0][1]))
+            if t:
+                self.after_op(self.pack_into(a.fs, [s for s, _ in pairs], *t))
+            return
         if getattr(dst_fs, "readonly", False):
-            QMessageBox.warning(self, "TCLinux", "Архив открыт только для чтения — класть в него файлы нельзя.")
+            QMessageBox.warning(self, "TCLinux", "Только для чтения — класть сюда файлы нельзя.")
             return
         errors = self.bg("Перемещение" if move else "Копирование",
                          lambda ui: fileops.Transfer(ui, move, a.fs, dst_fs).run(pairs))

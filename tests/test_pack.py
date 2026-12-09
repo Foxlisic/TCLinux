@@ -1,0 +1,177 @@
+"""Упаковка в окне: Alt+F5 / Ctrl+F5 (новый архив и дописать), F5 и Ctrl+V в открытый архив (панель
+переоткрывается и видит новое), F6 в архив — нельзя, вложенный и .gz — только чтение."""
+import gzip, os, shutil, sys, tarfile, tempfile, threading, zipfile
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+try:
+    from PySide6.QtGui import QAction, QShortcut
+    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+except ImportError:
+    print("pack skip (нет PySide6)")
+    sys.exit(0)
+
+app = QApplication.instance() or QApplication([])
+tmp = tempfile.mkdtemp()
+try:
+    os.environ["HOME"] = os.path.join(tmp, "home")
+    os.makedirs(os.environ["HOME"])
+    left, right = os.path.join(tmp, "left"), os.path.join(tmp, "right")
+    os.makedirs(os.path.join(left, "sub"))
+    os.makedirs(right)
+    open(os.path.join(left, "a.txt"), "w").write("A")
+    open(os.path.join(left, "b.txt"), "w").write("B")
+    open(os.path.join(left, "sub", "c.txt"), "w").write("C")
+    with gzip.open(os.path.join(right, "one.txt.gz"), "wb") as g:
+        g.write(b"x")
+
+    import plugins, tclinux, theme, pack_dialog
+    from settings import Settings
+    from arcfs import ArchiveFS
+    from vfs import LOCAL
+    theme.apply(app, "light")
+    plugins.USER_DIR = os.path.join(tmp, "nouser")
+    st = Settings(os.path.join(tmp, "s.json"))
+    w = tclinux.MainWindow(left, right, st)
+    w.bg = lambda title, fn, **kw: fn(type("UI", (), {"begin": lambda *a: 0, "progress": lambda *a: 0,
+                                                       "end": lambda *a: 0, "ask_overwrite": lambda *a: "overwrite",
+                                                       "cancel": threading.Event()})())
+    warned = []
+    QMessageBox.warning = staticmethod(lambda *a, **k: warned.append(str(a[2]) if len(a) > 2 else str(a)))
+    L, R = w.lside.current(), w.rside.current()
+    w.set_active(L)
+
+    keys = {x.key().toString() for x in w.findChildren(QShortcut)} | {
+        x.shortcut().toString() for x in w.findChildren(QAction)}
+    assert {"Alt+F5", "Ctrl+F5"} <= keys, keys
+
+    def select(panel, *names):
+        panel.load(panel.path, select=names[0])
+        panel.marked = {os.path.join(panel.path, n) for n in names} if len(names) > 1 else set()
+
+    # имя по умолчанию: один файл — без расширения, несколько — имя каталога
+    assert pack_dialog.default_name(["/x/a.txt"], "/x") == "a"
+    assert pack_dialog.default_name(["/x/a.tar.gz"], "/x") == "a"
+    assert pack_dialog.default_name(["/x/a", "/x/b"], "/home/me/proj") == "proj"
+
+    # ---------- Alt+F5: новый архив в соседней панели ----------
+    seen = {}
+
+    def run_dialog(fmt_suffix=None, target=None):
+        def fake(dlg):
+            seen["target"] = dlg.target.text()
+            if fmt_suffix:
+                dlg.fmt.setCurrentIndex(dlg.fmt.findData(fmt_suffix))
+                seen["after_fmt"] = dlg.target.text()
+            if target is not None:
+                dlg.target.setText(target)
+            return QDialog.Accepted
+        pack_dialog.PackDialog.exec = fake
+
+    select(L, "a.txt", "sub")
+    run_dialog()
+    w.op_pack()
+    assert seen["target"] == right + "/left.zip", seen
+    arc = os.path.join(right, "left.zip")
+    with zipfile.ZipFile(arc) as z:
+        assert sorted(z.namelist()) == ["a.txt", "sub/", "sub/c.txt"], z.namelist()
+    assert R.current_path() == arc                                       # курсор на новом архиве
+    # формат меняет расширение в поле; выбор запоминается
+    select(L, "b.txt")
+    run_dialog(".tar.gz")
+    w.op_pack()
+    assert seen["target"] == right + "/b.zip" and seen["after_fmt"] == right + "/b.tar.gz", seen
+    with tarfile.open(os.path.join(right, "b.tar.gz")) as t:
+        assert t.getnames() == ["b.txt"]
+    assert Settings(os.path.join(tmp, "s.json"))["pack_format"] == ".tar.gz"
+    # без расширения — допишется выбранное; в существующий — добавится
+    select(L, "b.txt")
+    run_dialog(".zip", target=right + "/left")
+    w.op_pack()
+    with zipfile.ZipFile(arc) as z:
+        assert sorted(z.namelist()) == ["a.txt", "b.txt", "sub/", "sub/c.txt"], z.namelist()
+    # каталог вместо имени — архив с именем по умолчанию внутри него
+    os.makedirs(os.path.join(right, "dst"))
+    run_dialog(".zip", target=os.path.join(right, "dst"))
+    w.op_pack()
+    assert os.listdir(os.path.join(right, "dst")) == ["b.zip"]
+
+    # ---------- F5 в открытый архив ----------
+    R.load(right, select="left.zip")
+    R.enter()
+    assert isinstance(R.fs, ArchiveFS)
+    R.load("/sub", fs=R.fs)
+    old_fs = R.fs
+    w.set_active(L)
+    select(L, "b.txt")
+    w.op_transfer(move=False, target=R.uri() + "/")
+    assert R.fs is not old_fs and old_fs.closed and R.path == "/sub"     # переоткрыт, остались в /sub
+    assert sorted(e.name for e in R.fs.listdir("/sub")) == ["b.txt", "c.txt"]
+    with zipfile.ZipFile(arc) as z:
+        assert z.read("sub/b.txt") == b"B"
+    # F6 в архив — нельзя
+    warned.clear()
+    w.op_transfer(move=True, target=R.uri() + "/")
+    assert warned and "только копированием" in warned[-1] and os.path.exists(os.path.join(left, "b.txt"))
+    # Ctrl+V в архив
+    select(L, "a.txt")
+    w.clip_put(L, cut=True)
+    w.clip_paste(R)
+    assert os.path.exists(os.path.join(left, "a.txt"))                    # вырезали — а в архив только копия
+    assert "a.txt" in [e.name for e in R.fs.listdir("/sub")]
+    w.file_clip = None
+    app.clipboard().clear()
+    # меню правой кнопки: «Упаковать», «Вставить» в архиве доступна
+    m = w.build_context_menu(L, L.tree.currentItem())
+    assert any("Упаковать" in a.text().replace("&", "") for a in m.actions())
+    m.deleteLater()
+
+    # ---------- только чтение: .gz и вложенный архив ----------
+    R.load(right, fs=LOCAL, select="one.txt.gz")
+    R.enter()
+    assert isinstance(R.fs, ArchiveFS)
+    warned.clear()
+    w.set_active(L)
+    select(L, "b.txt")
+    w.op_transfer(move=False, target=R.uri() + "/")
+    assert warned and "только для чтения" in warned[-1], warned
+    shutil.copy(arc, os.path.join(left, "inner.zip"))
+    with zipfile.ZipFile(os.path.join(right, "outer.zip"), "w") as z:
+        z.write(os.path.join(left, "inner.zip"), "inner.zip")
+    R.load(right, fs=LOCAL, select="outer.zip")
+    R.enter()
+    R.load("/", fs=R.fs, select="inner.zip")
+    R.enter()
+    assert len(R.fs.chain()) == 3
+    warned.clear()
+    w.op_transfer(move=False, target=R.uri() + "/")
+    assert warned and "внутри другого архива" in warned[-1], warned
+    R.load(right, fs=LOCAL)
+    w.gc_archives()
+
+    # ---------- архив «на сервере»: скачать, собрать, залить атомарно (права — как были) ----------
+    from vfs import LocalFS, REGISTRY
+
+    class Remote(LocalFS):
+        local, scheme, alias, prefix = False, "sftp", "fake@host", "sftp://fake@host"
+
+        def uri(self, path):
+            return self.prefix + path
+    rfs = Remote()
+    REGISTRY.add(rfs.prefix, rfs)
+    rarc = os.path.join(right, "remote.tar.gz")
+    errs = w.pack_into(LOCAL, [os.path.join(left, "a.txt")], rfs, rarc)
+    assert not errs and tarfile.open(rarc).getnames() == ["a.txt"], errs
+    os.chmod(rarc, 0o600)
+    errs = w.pack_into(LOCAL, [os.path.join(left, "sub")], rfs, rarc, "deep")
+    assert not errs and sorted(tarfile.open(rarc).getnames()) == ["a.txt", "deep/sub", "deep/sub/c.txt"], errs
+    assert oct(os.stat(rarc).st_mode & 0o777) == "0o600"
+    assert not [f for f in os.listdir(right) if "tclinux-tmp" in f]
+    before = open(rarc, "rb").read()
+    errs = w.pack_into(LOCAL, [os.path.join(left, "нет")], rfs, rarc)  # ошибка — на сервер ничего не льём
+    assert errs and open(rarc, "rb").read() == before, errs
+    REGISTRY.remove(rfs)
+    print("pack window ok")
+finally:
+    app.clipboard().clear()
+    shutil.rmtree(tmp, ignore_errors=True)

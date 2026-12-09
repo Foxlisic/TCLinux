@@ -20,13 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QListWidget, QListWidgetItem, QMenu,
-                               QMessageBox, QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QMenu, QMessageBox, QPushButton, QVBoxLayout)
 
 import plugin_api
 from bg import run_bg
-from plugin_api import (API_VERSION, RESERVED_KEYS, STATUS_TAGS, Context, PanelStatus, PluginAPI, Progress,
-                        format_error, hold_script, match_suffix)
+from plugin_api import (API_VERSION, RESERVED_KEYS, STATUS_TAGS, VIEWER_KEYS, Context, PanelStatus, PluginAPI,
+                        Progress, SettingsContext, ViewerContext, format_error, hold_script, match_suffix)
 from settings import ssh_shell_command, terminal_command
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +42,7 @@ class Plugin:
         self.id = os.path.basename(folder)
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
         self.archives, self.open_hooks, self.status_providers = [], [], []
+        self.viewer_commands, self.settings_fn = [], None
 
     @property
     def name(self):
@@ -125,10 +126,16 @@ class Host:
     def other_panel(self):
         return self.main.other()
 
-    def run_bg(self, title, fn, progress=False):
+    def run_bg(self, title, fn, progress=False, parent=None):
+        parent = parent or self.main
         if progress:                     # плагину — только begin/progress/cancelled, не весь внутренний ui
-            return run_bg(self.main, title, lambda ui: fn(Progress(ui)), delay=0.3)
-        return run_bg(self.main, title, lambda ui: fn(), delay=0.3)
+            return run_bg(parent, title, lambda ui: fn(Progress(ui)), delay=0.3)
+        return run_bg(parent, title, lambda ui: fn(), delay=0.3)
+
+    def open_external(self, path):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def view_text(self, title, text, lang):
         import tempfile
@@ -159,10 +166,11 @@ class Host:
         return {"text": C.TEXT, "bg": C.BG, "hint": C.HINT, "error": C.ERROR, "ok": C.WRITABLE_FG,
                 "accent": C.ACTIVE_HDR}[name].name()
 
-    def message(self, kind, text):
+    def message(self, kind, text, parent=None):
+        parent = parent or self.main
         if kind == "ask":
-            return QMessageBox.question(self.main, "TCLinux", text) == QMessageBox.Yes
-        (QMessageBox.information if kind == "info" else QMessageBox.warning)(self.main, "TCLinux", text)
+            return QMessageBox.question(parent, "TCLinux", text) == QMessageBox.Yes
+        (QMessageBox.information if kind == "info" else QMessageBox.warning)(parent, "TCLinux", text)
         return None
 
     def status(self, text, ms):
@@ -246,6 +254,11 @@ class PluginManager:
             self._add_buttons(p, api.commands)
             p.archives, p.open_hooks = api.archives, api.open_hooks
             p.status_providers = api.status_providers
+            p.viewer_commands, p.settings_fn = api.viewer_commands, api.settings_fn
+            for vc in p.viewer_commands:
+                if vc.key and (QKeySequence(vc.key).isEmpty() or QKeySequence(vc.key).toString() in VIEWER_KEYS):
+                    p.error = f"клавиша {vc.key} занята просмотрщиком — «{vc.title}» без клавиши"
+                    vc.key = None
             for c in api.commands:
                 self._add(p, c, taken)
         self.menu.addSeparator()
@@ -446,6 +459,51 @@ class PluginManager:
             QMessageBox.warning(self.main, "Ошибка плагина",
                                 f"Плагин «{c.plugin_id}», команда «{c.title.replace('&', '')}»:\n\n{format_error(e)}")
 
+    # ---------- просмотрщик F3 (API 6) ----------
+    def viewer_menu(self, viewer, menu):
+        """Пункты плагинов в меню «Файл» просмотрщика — по суффиксу открытого файла."""
+        name = posixpath.basename(viewer.source.rstrip("/")) or os.path.basename(viewer.path)
+        added = False
+        for p in self.plugins:
+            if not p.loaded or not self.enabled(p):
+                continue
+            for vc in p.viewer_commands:
+                if vc.suffixes and not match_suffix(name, vc.suffixes):
+                    continue
+                if not added:
+                    menu.addSeparator()
+                    added = True
+                a = QAction(vc.title, viewer)
+                if vc.key:
+                    a.setShortcut(QKeySequence(vc.key))
+                a.triggered.connect(lambda _=False, vc=vc: self.run_viewer(vc, viewer))
+                menu.addAction(a)
+
+    def run_viewer(self, vc, viewer):
+        title = vc.title.replace("&", "")
+        try:
+            vc.fn(ViewerContext(self.host, self.store(vc.plugin_id), self.main.save_settings, viewer))
+        except plugin_api.PluginError as e:
+            QMessageBox.warning(viewer, title, str(e))
+        except plugin_api.Cancelled:
+            viewer.statusBar().showMessage("Отменено", 4000)
+        except Exception as e:                              # noqa: BLE001
+            traceback.print_exc()
+            QMessageBox.warning(viewer, "Ошибка плагина",
+                                f"Плагин «{vc.plugin_id}», команда «{title}»:\n\n{format_error(e)}")
+
+    def open_settings(self, p, parent=None):
+        if not p.settings_fn:
+            return
+        parent = parent or self.main
+        try:
+            p.settings_fn(SettingsContext(self.host, self.store(p.id), self.main.save_settings, parent))
+        except plugin_api.PluginError as e:
+            QMessageBox.warning(parent, p.name, str(e))
+        except Exception as e:                              # noqa: BLE001
+            traceback.print_exc()
+            QMessageBox.warning(parent, "Ошибка плагина", f"Плагин «{p.id}», настройки:\n\n{format_error(e)}")
+
     # ---------- окно «Плагины» ----------
     def dialog(self):
         d = QDialog(self.main)
@@ -464,6 +522,8 @@ class PluginManager:
             fmts = [f.title for f in p.archives] + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks]
             if fmts:
                 text += "\n    " + "; ".join(fmts)
+            if p.viewer_commands:
+                text += "\n    F3: " + "; ".join(vc.title.replace("&", "") for vc in p.viewer_commands)
             if p.commands:
                 text += "\n    " + "; ".join(c.title.replace("&", "") + (f" [{c.key}]" if c.key else "")
                                              for c in p.commands)
@@ -477,6 +537,26 @@ class PluginManager:
         if not self.plugins:
             lst.addItem("Плагинов нет")
         lay.addWidget(lst, 1)
+        row = QHBoxLayout()
+        cfg = QPushButton("&Настройки…")
+        cfg.setAutoDefault(False)
+        by_id0 = {p.id: p for p in self.plugins}
+
+        def cur_plugin():
+            it = lst.currentItem()
+            return by_id0.get(it.data(Qt.UserRole)) if it else None
+
+        def upd():
+            p = cur_plugin()
+            cfg.setEnabled(bool(p and p.settings_fn and p.loaded))
+            cfg.setToolTip("" if cfg.isEnabled() else "У плагина нет настроек (или он выключен)")
+        lst.currentItemChanged.connect(lambda *_: upd())
+        cfg.clicked.connect(lambda: self.open_settings(cur_plugin(), d))
+        row.addWidget(cfg)
+        row.addStretch(1)
+        lay.addLayout(row)
+        upd()
+        self._dialog = d                                    # для тестов
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(d.accept)
         bb.rejected.connect(d.reject)

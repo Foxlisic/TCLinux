@@ -10,6 +10,7 @@
 Заодно стиль-обёртка AltNavStyle: одиночное нажатие Alt переводит фокус в главное меню
 (в Linux-стилях Qt это по умолчанию выключено).
 """
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
@@ -161,6 +162,18 @@ def apply(app, mode: str) -> str:
         app.setPalette(pal)
     _state["kind"] = kind
     return kind
+
+
+@contextmanager
+def light_colors():
+    """Временно светлые цвета (печать в PDF из тёмной темы: подложки кода, подсветка — для бумаги)."""
+    was_dark = C.dark
+    _fill(LIGHT)
+    try:
+        yield
+    finally:
+        if was_dark:
+            _fill(DARK)
 
 
 def current_mode() -> str:

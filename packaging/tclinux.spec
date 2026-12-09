@@ -22,6 +22,10 @@ Recommends:     python3dist(paramiko)
 Recommends:     python3dist(keyring)
 Suggests:       python3dist(pymysql)
 Suggests:       python3dist(psycopg)
+Suggests:       pandoc
+Suggests:       texlive-xetex
+Suggests:       weasyprint
+Suggests:       python3dist(markdown)
 Recommends:     glib2
 
 %description
