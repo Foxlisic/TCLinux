@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- git diff: лист с «+» и «−» -->
+  <path d="M7 3h13l6 6v20H7z" fill="none" stroke="#7A8590" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M12 13h8M16 9v8" stroke="#2E9E4F" stroke-width="3" stroke-linecap="round"/>
+  <path d="M12 23h8" stroke="#D2452F" stroke-width="3" stroke-linecap="round"/>
+</svg>

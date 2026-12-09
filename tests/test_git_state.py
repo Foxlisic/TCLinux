@@ -125,6 +125,35 @@ try:
     gitmenu = [a.menu() for a in w.menuBar().actions() if a.text() == "G&IT"][0]
     assert [a.text().split("\t")[0] for a in gitmenu.actions()][0] == "&Состояние…"
     assert gitmenu.actions()[0].shortcut().toString() == "Ctrl+I"           # «Состояние» — Ctrl+I
+    # кнопки git на панели инструментов: pull, push, diff — со значками; вне репозитория — неактивны
+    btns = {a.text(): a for a, c in w.plugins.tool_actions if c is not None}
+    assert set(btns) == {"Получить (pull)", "Отправить (push)", "Изменения (diff)"}, set(btns)
+    assert all(not a.icon().isNull() for a in btns.values())
+    tb_actions = w.toolbar.actions()
+    assert tb_actions.index(btns["Получить (pull)"]) > [x.text() for x in tb_actions].index("★ Закладки")
+    w.set_active(w.lside.current())
+    assert all(a.isEnabled() for a in btns.values())
+    w.set_active(w.rside.current())                                   # tmp — не репозиторий
+    assert not any(a.isEnabled() for a in btns.values())
+    w.set_active(w.lside.current())
+    # окно просмотра из модального окна плагина — дочернее ему (иначе модальное его блокирует)
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QDialog
+    from viewer import ViewerWindow
+    modal = QDialog(w)
+    seen = {}
+
+    def open_view():
+        w.plugins.host.view_text("diff", "+a\n", "diff")
+        v = [x for x in app.topLevelWidgets() if isinstance(x, ViewerWindow)][-1]
+        seen["parent"] = v.parentWidget()
+        seen["window"] = v.isWindow()
+        v.close()
+        modal.reject()
+    QTimer.singleShot(50, open_view)
+    modal.exec()
+    assert seen == {"parent": modal, "window": True}, seen
+
     # правая кнопка: в репозитории — подменю GIT, вне — нет
     L = w.lside.current()
     m = w.build_context_menu(L, None)

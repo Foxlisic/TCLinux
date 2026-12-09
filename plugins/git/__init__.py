@@ -510,9 +510,26 @@ def _in_repo(ctx):
     return ctx.kind == "local" and gc.find_root(ctx.path) is not None
 
 
+def _remote_visible(ctx):
+    """pull/push: в локальном репозитории или на SFTP (там git на сервере; проверить без процессов нельзя)."""
+    return ctx.kind == "sftp" or _in_repo(ctx)
+
+
+# кнопки на панели инструментов: команда -> (значок, подсказка, когда доступна)
+_TOOLBAR = {
+    "pull": ("icons/pull.svg", "git pull — получить изменения (в терминале)", _remote_visible),
+    "push": ("icons/push.svg", "git push — отправить коммиты (в терминале)", _remote_visible),
+    "diff": ("icons/diff.svg", "git diff — изменения выделенного или всего репозитория", _in_repo),
+}
+
+
 def register(api):
     for cid, title, fn in _COMMANDS:
+        icon, tip, vis = _TOOLBAR.get(cid, (None, None, None))
+        if vis is None and cid in _IN_CONTEXT:
+            vis = _in_repo
         api.command(cid, title, fn, where="files", menu=MENU, key=_KEYS.get(cid),
-                    context=cid in _IN_CONTEXT, visible=_in_repo if cid in _IN_CONTEXT else None)
+                    context=cid in _IN_CONTEXT, visible=vis,
+                    toolbar=cid in _TOOLBAR, icon=icon, tooltip=tip)
     api.command("git", "Все команды…", cmd_choose, key="F12", where="files", menu=MENU)
     api.panel_status(_panel_status)

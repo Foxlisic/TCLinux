@@ -1335,6 +1335,7 @@ class MainWindow(QMainWindow):
         a = tb.addAction("★ Закладки", self.op_bookmarks)
         a.setShortcut(QKeySequence("Ctrl+D"))
         a.setToolTip("Закладки (Ctrl+D)")
+        self.toolbar = tb                       # сюда же — кнопки плагинов (git: pull, push, diff)
         self.addToolBar(tb)
 
     # ---------- логика ----------
@@ -1366,6 +1367,9 @@ class MainWindow(QMainWindow):
     def _on_path_changed(self, *_):
         if self.active:
             self.cmd_label.setText(self.active.uri() + ">")
+            plugins_ = getattr(self, "plugins", None)
+            if plugins_ is not None:
+                plugins_.update_buttons()      # кнопки плагинов: доступны ли здесь
 
     def refresh(self):
         for side in (self.lside, self.rside):

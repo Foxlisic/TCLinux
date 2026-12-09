@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- git push: стрелка вверх из лотка -->
+  <path d="M5 20v6h22v-6" fill="none" stroke="#7A8590" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16 20V5" stroke="#2F7FD8" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M9.5 10.5L16 4l6.5 6.5" fill="none" stroke="#2F7FD8" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

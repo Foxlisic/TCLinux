@@ -141,9 +141,16 @@ class Host:
         fd, path = tempfile.mkstemp(dir=d, prefix="view-", suffix="." + ext)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        w = ViewerWindow(path, self.main, font=self.main.viewer_font(), title=title,
+        # из модального окна плагина (например, «Состояние» git) — окно просмотра делаем его дочерним:
+        # иначе модальное окно перехватывает ввод, и просмотр тут же уходит под него и не открывается
+        from PySide6.QtWidgets import QApplication
+        parent = QApplication.activeModalWidget() or self.main
+        w = ViewerWindow(path, parent, font=self.main.viewer_font(), title=title,
                          on_font_size=self.main.set_viewer_size)
+        w.setWindowFlag(Qt.Window, True)
         w.show()
+        w.raise_()
+        w.activateWindow()
 
     def color(self, name):
         from theme import C
@@ -189,6 +196,7 @@ class PluginManager:
         self.actions: list[QAction] = []
         self.menu = menu                                    # «Плагины» в главном меню
         self.top_menus = {}                                 # свои меню плагинов: заголовок -> QMenu
+        self.tool_actions = []                              # кнопки плагинов на панели инструментов: (QAction, команда)
 
     # ---------- состояние ----------
     def enabled(self, p: Plugin) -> bool:
@@ -211,6 +219,12 @@ class PluginManager:
             self.main.removeAction(a)
         self.actions.clear()
         self.menu.clear()
+        tb = getattr(self.main, "toolbar", None)
+        for a, _c in self.tool_actions:                     # кнопки плагинов — заново
+            if tb is not None:
+                tb.removeAction(a)
+            a.deleteLater()
+        self.tool_actions.clear()
         for m in self.top_menus.values():                   # свои меню плагинов — заново
             self.main.menuBar().removeAction(m.menuAction())
             m.deleteLater()
@@ -220,7 +234,7 @@ class PluginManager:
         for p in self.plugins:
             if p.error or not self.enabled(p):
                 continue
-            api = PluginAPI(p.id, self.store(p.id))
+            api = PluginAPI(p.id, self.store(p.id), p.folder)
             try:
                 import_plugin(p).register(api)
                 p.loaded = True
@@ -229,6 +243,7 @@ class PluginManager:
                 traceback.print_exc()
                 continue
             p.commands = api.commands
+            self._add_buttons(p, api.commands)
             p.archives, p.open_hooks = api.archives, api.open_hooks
             p.status_providers = api.status_providers
             for c in api.commands:
@@ -258,6 +273,55 @@ class PluginManager:
                 self.main.addAction(a)                      # клавиша работает в любом месте окна
         self.target_menu(c).addAction(a)
         self.actions.append(a)
+
+    def _add_buttons(self, p, commands):
+        """Кнопки плагина на панели инструментов: после кнопок программы, группа плагина — через разделитель."""
+        tb = getattr(self.main, "toolbar", None)
+        cmds = [c for c in commands if c.toolbar]
+        if tb is None or not cmds:
+            return
+        sep = tb.addSeparator()
+        self.tool_actions.append((sep, None))
+        for c in cmds:
+            title = c.title.replace("&", "").rstrip("…").strip()
+            icon = self._icon(p, c.icon)
+            a = QAction(icon, title, self.main) if icon is not None else QAction(title, self.main)
+            a.setToolTip(c.tooltip or (title + (f" ({c.key})" if c.key else "")))
+            a.triggered.connect(lambda _=False, c=c: self.run(c))
+            tb.addAction(a)
+            self.tool_actions.append((a, c))
+        self.update_buttons()
+
+    @staticmethod
+    def _icon(p, name):
+        from PySide6.QtGui import QIcon
+        if not name:
+            return None
+        path = os.path.normpath(os.path.join(p.folder, name))
+        if path.startswith(os.path.normpath(p.folder) + os.sep) and os.path.isfile(path):
+            icon = QIcon(path)                             # файл плагина (только внутри его папки)
+            if not icon.isNull():
+                return icon
+        icon = QIcon.fromTheme(name)
+        return None if icon.isNull() else icon
+
+    def update_buttons(self):
+        """Кнопки плагинов: доступны, только когда visible(ctx) для активной панели — True."""
+        panel = getattr(self.main, "active", None)
+        if panel is None:
+            return
+        is_db = getattr(panel.fs, "scheme", "") == "db"
+        for a, c in self.tool_actions:
+            if c is None:
+                continue
+            ok = not (c.where == "files" and is_db)
+            if ok and c.visible is not None:
+                try:
+                    ctx = Context(self.host, self.store(c.plugin_id), self.main.save_settings, panel=panel)
+                    ok = bool(c.visible(ctx))
+                except Exception:                           # noqa: BLE001
+                    ok = False
+            a.setEnabled(ok)
 
     def target_menu(self, c):
         """Куда в главном меню: своё меню плагина (menu=…) — перед «Плагины», иначе «Плагины»."""

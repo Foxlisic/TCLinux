@@ -48,7 +48,7 @@ def register(api):
                                                        "cancel": threading.Event()})())
     QMessageBox.warning = staticmethod(lambda *a, **k: None)
     L, R = w.lside.current(), w.rside.current()
-    assert plugin_api.API_VERSION == 4
+    assert plugin_api.API_VERSION >= 4
 
     def item(panel, name):
         for i in range(panel.tree.topLevelItemCount()):

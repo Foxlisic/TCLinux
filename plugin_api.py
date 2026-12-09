@@ -13,7 +13,7 @@ API history: 1 — commands, Context. 2 — archives as folders (api.archive), �
 (api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). 3 — marks on panel items and
 a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=True). 4 — commands
 in an own top-level menu (menu=), in the right-click menu (context=, visible=), status colors in
-ctx.color().
+ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=).
 Plugins written for older versions still load.
 """
 import posixpath
@@ -22,7 +22,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 4
+API_VERSION = 5
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -117,9 +117,11 @@ class StatusProvider:
 
 
 class Command:
-    def __init__(self, plugin_id, cid, title, fn, key, where, menu=None, context=False, visible=None):
+    def __init__(self, plugin_id, cid, title, fn, key, where, menu=None, context=False, visible=None,
+                 toolbar=False, icon=None, tooltip=None):
         self.plugin_id, self.id, self.title, self.fn, self.key, self.where = plugin_id, cid, title, fn, key, where
         self.menu, self.context, self.visible = menu, context, visible
+        self.toolbar, self.icon, self.tooltip = toolbar, icon, tooltip
 
 
 class PluginAPI:
@@ -127,8 +129,9 @@ class PluginAPI:
 
     version = API_VERSION
 
-    def __init__(self, plugin_id: str, store: dict):
+    def __init__(self, plugin_id: str, store: dict, folder: str = ""):
         self.plugin_id = plugin_id
+        self.folder = folder                  # папка плагина: от неё считаются пути icon=
         self.commands: list[Command] = []
         self.archives: list[ArchiveFormat] = []
         self.open_hooks: list[OpenHook] = []
@@ -136,7 +139,8 @@ class PluginAPI:
         self._store = store
 
     def command(self, id: str, title: str, run, key: str | None = None, where: str = "files",
-                menu: str | None = None, context: bool = False, visible=None):
+                menu: str | None = None, context: bool = False, visible=None,
+                toolbar: bool = False, icon: str | None = None, tooltip: str | None = None):
         """Add a command: item in the «Плагины» menu, optional hotkey.
 
         id     — short unique name within the plugin, [a-z0-9_-]
@@ -149,7 +153,12 @@ class PluginAPI:
         context — [API 4] also show the command in the right-click menu of a panel item
         visible — [API 4] function visible(ctx) -> bool: show it in the right-click menu only when
                  True. Called in the UI thread each time the menu opens: must be instant (no
-                 processes, no network); an exception = not shown
+                 processes, no network); an exception = not shown. [API 5] For a toolbar button:
+                 enabled only when True (re-checked when the active panel changes directory)
+        toolbar — [API 5] also a button on the main toolbar (after the program's buttons)
+        icon    — [API 5] button icon: a file of the plugin ("icons/pull.svg", relative to the
+                 plugin folder) or a freedesktop theme name ("vcs-pull"); none found — a text button
+        tooltip — [API 5] tooltip of the button (default: title + key)
         """
         if not callable(run):
             raise TypeError("run must be callable")
@@ -159,7 +168,8 @@ class PluginAPI:
             raise TypeError("visible must be callable")
         if menu is not None and not str(menu).replace("&", "").strip():
             raise ValueError("menu must be a non-empty title")
-        self.commands.append(Command(self.plugin_id, id, title, run, key, where, menu, bool(context), visible))
+        self.commands.append(Command(self.plugin_id, id, title, run, key, where, menu, bool(context), visible,
+                                     bool(toolbar), icon, tooltip))
 
     def archive(self, suffixes, open, title: str = ""):
         """[API 2] Show files with these suffixes as folders: Enter goes inside, F5 copies out.
