@@ -481,3 +481,174 @@ def apply_rows(root: str, rows, initial: bool = False):
         if res is None or res.returncode:
             errors.append(err_text(res))
     return len(add), len([r for r in rows if r.group == "staged" and not r.checked]), errors
+
+
+# ------------------------------------------------------------------ патчи (.patch / .diff)
+PATCH_SUFFIXES = [".patch", ".diff"]
+PATCH_LIMIT = 32 << 20                       # больше — это не патч, а что-то не то
+
+
+class PatchFile:
+    """Файл из патча. path — как его видит git apply (после -p1); kind — для показа:
+    'modified' | 'new' | 'deleted' | 'renamed' | 'mode' | 'binary'."""
+    __slots__ = ("path", "added", "deleted", "kind", "old", "text", "checked")
+
+    def __init__(self, path, added=None, deleted=None):
+        self.path, self.added, self.deleted = path, added, deleted
+        self.kind, self.old, self.text, self.checked = "modified", "", "", True
+
+    def __repr__(self):
+        return f"PatchFile({self.path!r}, +{self.added} -{self.deleted}, {self.kind})"
+
+
+def patch_numstat(root: str, patch: str):
+    """Список файлов патча от самого git: [(путь, +строк|None, -строк|None)] (None — двоичный).
+    Не тот формат — ValueError с текстом git."""
+    res = run_git(root, "apply", "--numstat", "-z", "--", patch)
+    if res is None:
+        raise ValueError("git не ответил (нет git или таймаут)")
+    if res.returncode:
+        raise ValueError(err_text(res))
+    out = []
+    for rec in decode(res.stdout).split("\0"):
+        if not rec.strip("\n"):
+            continue
+        parts = rec.lstrip("\n").split("\t", 2)
+        if len(parts) != 3:
+            continue
+        a, d, path = parts
+        out.append((path, None if a == "-" else _int(a, 0), None if d == "-" else _int(d, 0)))
+    return out
+
+
+def _unquote(name: str) -> str:
+    """Имя из заголовка патча: "a/\\320\\244.txt" (git экранирует не-ASCII) -> 'a/Ф.txt'."""
+    name = name.strip()
+    if not (len(name) >= 2 and name[0] == '"' and name[-1] == '"'):
+        return name.split("\t")[0]          # у diff -u после имени бывает «\tдата»
+    body, out, i = name[1:-1], bytearray(), 0
+    esc = {"n": 10, "t": 9, '"': 34, "\\": 92, "a": 7, "b": 8, "f": 12, "r": 13, "v": 11}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nx = body[i + 1]
+            if nx in "01234567" and i + 3 < len(body) + 1:
+                out.append(int(body[i + 1:i + 4], 8) & 0xFF)
+                i += 4
+                continue
+            out.append(esc.get(nx, ord(nx)))
+            i += 2
+            continue
+        out += ch.encode("utf-8")
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _strip1(name: str) -> str:
+    name = _unquote(name)
+    return name.split("/", 1)[1] if "/" in name else name
+
+
+def split_patch(text: str) -> list:
+    """Патч -> [(путь после -p1, вид, старое имя, текст куска)]. Только для показа: список файлов
+    и что применять решает git (patch_numstat / --include)."""
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, l in enumerate(lines) if l.startswith("diff --git ")]
+    if not starts:                           # обычный diff -u: куски начинаются с «--- » перед «+++ »
+        starts = [i for i, l in enumerate(lines[:-1]) if l.startswith("--- ") and lines[i + 1].startswith("+++ ")]
+    out = []
+    for n, s in enumerate(starts):
+        e = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        chunk = lines[s:e]
+        path = old = ""
+        kind = "modified"
+        minus = plus = None
+        for l in chunk:
+            if l.startswith("@@"):
+                break                        # дальше — содержимое, заголовков нет
+            body = l.rstrip("\n")
+            if body.startswith("--- "):
+                minus = body[4:]
+            elif body.startswith("+++ "):
+                plus = body[4:]
+            elif body.startswith("new file mode"):
+                kind = "new"
+            elif body.startswith("deleted file mode"):
+                kind = "deleted"
+            elif body.startswith("rename from "):
+                old, kind = _unquote(body[12:]), "renamed"
+            elif body.startswith("rename to "):
+                path = _unquote(body[10:])
+            elif body.startswith("old mode") and kind == "modified":
+                kind = "mode"
+            elif body.startswith(("GIT binary patch", "Binary files")) and kind == "modified":
+                kind = "binary"
+        if not path:
+            if plus and plus.split("\t")[0].strip() != "/dev/null":
+                path = _strip1(plus)
+            elif minus and minus.split("\t")[0].strip() != "/dev/null":
+                path = _strip1(minus)
+                kind = "deleted"
+            else:                            # git без ---/+++ (двоичный, права): «diff --git a/X b/X»
+                head = chunk[0].rstrip("\n")[len("diff --git "):]
+                if head.startswith('"'):
+                    q = head.find('" ', 1)
+                    path = _strip1(head[q + 2:]) if q > 0 else ""
+                else:
+                    half = (len(head) - 1) // 2  # «a/X b/X» — одинаковые половины
+                    path = _strip1(head[half + 1:]) if head[:half][2:] == head[half + 1:][2:] else ""
+        if kind == "mode" and any(l.startswith("@@") for l in chunk):
+            kind = "modified"                # и права, и содержимое — главное, что содержимое
+        if plus and plus.startswith("/dev/null") and kind == "modified":
+            kind = "deleted"
+        if minus and minus.startswith("/dev/null") and kind == "modified":
+            kind = "new"
+        out.append((path, kind, old, "".join(chunk)))
+    return out
+
+
+def patch_files(root: str, patch: str) -> list:
+    """Файлы патча с числами от git и видом/текстом из разбора. -> [PatchFile]"""
+    with open(patch, "rb") as f:
+        data = f.read(PATCH_LIMIT + 1)
+    if len(data) > PATCH_LIMIT:
+        raise ValueError(f"файл больше {PATCH_LIMIT >> 20} МБ — на патч не похоже")
+    parsed = {p: (k, o, t) for p, k, o, t in split_patch(decode(data))}
+    files = []
+    for path, a, d in patch_numstat(root, patch):
+        pf = PatchFile(path, a, d)
+        if path in parsed:
+            pf.kind, pf.old, pf.text = parsed[path]
+        if a is None and pf.kind == "modified":
+            pf.kind = "binary"
+        files.append(pf)
+    return files
+
+
+def _glob_escape(path: str) -> str:
+    """--include — шаблон (wildmatch), а нам нужно имя буквально."""
+    return "".join("\\" + ch if ch in "*?[]\\" else ch for ch in path)
+
+
+def patch_args(patch: str, files, check: bool) -> list:
+    args = ["apply", "--whitespace=nowarn"]
+    if check:
+        args.append("--check")
+    chosen = [f for f in files if f.checked]
+    if len(chosen) != len(files):            # не всё — только отмеченные
+        args += [f"--include={_glob_escape(f.path)}" for f in chosen]
+    return args + ["--", patch]
+
+
+def apply_patch(root: str, patch: str, files):
+    """Сначала --check (ничего не трогает), чисто — применяем. -> (ok, текст ошибки)
+    git apply сам не пишет за пределы репозитория и не ходит по симлинкам из патча."""
+    if not any(f.checked for f in files):
+        return False, "Ничего не отмечено"
+    res = run_git(root, *patch_args(patch, files, check=True), timeout=WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        return False, "Проверка (git apply --check) не прошла — ничего не изменено:\n\n" + err_text(res)
+    res = run_git(root, *patch_args(patch, files, check=False), timeout=WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        return False, "git apply:\n\n" + err_text(res)
+    return True, ""

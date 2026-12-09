@@ -255,6 +255,47 @@ def cmd_state(ctx):
         cmd_commit(ctx)
 
 
+def _patch_roots(ctx, patch_dir):
+    """Куда применять: репозиторий панели (где лежит патч), потом — соседней панели."""
+    roots = []
+    for d in (patch_dir, ctx.other_path):
+        r = gc.find_root(d) if d else None
+        if r and r not in roots:
+            roots.append(r)
+    return roots
+
+
+def open_patch(ctx, path):
+    """Enter на .patch / .diff: окно «Применить патч». Не локально — пусть откроется как обычно."""
+    if ctx.kind != "local":
+        return False
+    if not gc.git_available():
+        raise PluginError("Не найден git")
+    roots = _patch_roots(ctx, ctx.path)
+    if not roots:
+        raise PluginError("Патч применяется к git-репозиторию, а ни эта, ни соседняя панель не в репозитории.\n\n"
+                          "Открой репозиторий в соседней панели и нажми Enter на патче ещё раз "
+                          "(посмотреть патч — F3).")
+    from .patch_dialog import PatchDialog
+    dlg = PatchDialog(ctx, path, roots)
+    if dlg.exec() and dlg.applied:
+        ctx.reload(both=True)
+        ctx.status(f"Патч применён: {posixpath.basename(path)} — файлов: {dlg.applied} ({dlg.root})", 8000)
+    return True
+
+
+def cmd_patch(ctx):
+    p = ctx.current or ""
+    if not any(p.lower().endswith(s) for s in gc.PATCH_SUFFIXES):
+        ctx.status("Встань на файл .patch или .diff")
+        return
+    open_patch(ctx, p)
+
+
+def _on_patch(ctx):
+    return ctx.kind == "local" and any((ctx.current or "").lower().endswith(s) for s in gc.PATCH_SUFFIXES)
+
+
 def cmd_choose(ctx):
     root = _repo_for(ctx)
     if root is None:
@@ -532,4 +573,7 @@ def register(api):
                     context=cid in _IN_CONTEXT, visible=vis,
                     toolbar=cid in _TOOLBAR, icon=icon, tooltip=tip)
     api.command("git", "Все команды…", cmd_choose, key="F12", where="files", menu=MENU)
+    api.command("patch", "Применить &патч…", cmd_patch, where="files", menu=MENU, context=True,
+                visible=_on_patch)
+    api.on_open(open_patch, gc.PATCH_SUFFIXES)
     api.panel_status(_panel_status)
