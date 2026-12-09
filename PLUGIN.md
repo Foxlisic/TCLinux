@@ -101,7 +101,7 @@ The right-click menu puts the cursor on the clicked item first (marks are kept),
 
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
-  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Shift+F4/F6/F8`, `Alt+F4`,
+  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Alt+F4`,
   `Ctrl+B C D F H L R T U V W X`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
@@ -216,7 +216,7 @@ Use it sparingly: every user expects Enter to "open" a file.
 | `ctx.path` | `str` | directory of the active panel (POSIX path in its file system) |
 | `ctx.uri` | `str` | the same for display: `/home/me/x` or `sftp://server/var/www` |
 | `ctx.is_local` | `bool` | `True` — local disk |
-| `ctx.kind` | `str` | **[API 2]** `"local"`, `"sftp"`, `"archive"` (inside an archive) or `"db"` |
+| `ctx.kind` | `str` | **[API 2]** `"local"`, `"sftp"`, `"archive"` (inside an archive or a file list `*.list.csv` — both read-only) or `"db"` |
 | `ctx.readonly` | `bool` | **[API 2]** `True` inside an archive: nothing can be written there |
 | `ctx.host` | `str \| None` | SFTP host alias for a server panel, else `None` |
 | `ctx.current` | `str \| None` | full path of the item under the cursor (may be the parent dir for `[..]`) |

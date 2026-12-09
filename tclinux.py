@@ -35,6 +35,7 @@ from db_dialog import DbConnectionsDialog
 from tunnel import Tunnel
 from icons import Icons
 import arcfs
+import listfs
 import plugin_api
 import menukeys
 from arcfs import ArchiveFS
@@ -345,7 +346,7 @@ class FilePanel(QFrame):
         if entries is None:
             return
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
-        left_archive = scheme(self.fs) == "arc" and fs is not self.fs
+        left_archive = scheme(self.fs) in ("arc", "list") and fs is not self.fs
         self.fs, self.path = fs, path
         if left_archive:                          # ушли из архива — может, его пора закрыть
             w = self.window()
@@ -356,7 +357,7 @@ class FilePanel(QFrame):
         self.tree.clear()
         self.tree.setHeaderLabels(self._headers(path))
 
-        if path != "/" or scheme(fs) == "arc":    # из корня архива «..» ведёт туда, где он лежит
+        if path != "/" or scheme(fs) in ("arc", "list"):   # из корня архива/списка «..» — туда, где он лежит
             up = FileItem(["[..]", "", "<DIR>", "", ""])
             up.setIcon(COL_NAME, self.icon_up)
             up.setData(0, ROLE_PATH, posixpath.dirname(path))
@@ -410,7 +411,7 @@ class FilePanel(QFrame):
     def _fetch(self, fs, path):
         """Записи каталога или None (ошибку уже показали / пользователь отменил)."""
         try:
-            if fs.local or scheme(fs) == "arc":
+            if fs.local or scheme(fs) in ("arc", "list"):
                 return fs.listdir(path)           # локально и в архиве (индекс в памяти) — мгновенно
             # сервер — в фоне; «Отмена» просто перестаёт ждать
             return run_bg(self.window(), f"Чтение {fs.uri(path)}",
@@ -495,10 +496,12 @@ class FilePanel(QFrame):
         p = item.data(0, ROLE_PATH)
         if item.data(0, ROLE_SORT) == "..":
             self.go_up()
+        elif scheme(self.fs) == "list" and self.path == "/":
+            self.window().reveal(LOCAL, p, enter_dir=bool(item.data(0, ROLE_ISDIR)))   # список -> к самому файлу
         elif item.data(0, ROLE_ISDIR):
             self.load(p)
         else:
-            self.window().open_file(self, p)     # плагины → архив как папка → приложение системы
+            self.window().open_file(self, p)     # плагины → список → архив как папка → приложение системы
 
     def go_up(self):
         if self.path == "/" and isinstance(self.fs, ArchiveFS):
@@ -623,6 +626,8 @@ class FilePanel(QFrame):
             color = C.DB_ACTIVE_HDR if self.is_active else C.DB_INACTIVE_HDR
         elif scheme(self.fs) == "arc":
             color = C.ARC_ACTIVE_HDR if self.is_active else C.ARC_INACTIVE_HDR
+        elif scheme(self.fs) == "list":
+            color = C.LIST_ACTIVE_HDR if self.is_active else C.LIST_INACTIVE_HDR
         else:
             color = C.REMOTE_ACTIVE_HDR if self.is_active else C.REMOTE_INACTIVE_HDR
         color = color.name()
@@ -948,7 +953,7 @@ class TabBar(QTabBar):
         for i in range(self.count()):
             panel = self.tabData(i)
             if panel is not None and not panel.fs.local:
-                bg = {"db": C.DB_TAB_BG, "arc": C.ARC_TAB_BG}.get(scheme(panel.fs), C.REMOTE_TAB_BG)
+                bg = {"db": C.DB_TAB_BG, "arc": C.ARC_TAB_BG, "list": C.LIST_TAB_BG}.get(scheme(panel.fs), C.REMOTE_TAB_BG)
                 p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), bg)
         p.end()
 
@@ -1032,7 +1037,7 @@ class PanelSide(QWidget):
         self.stack.removeWidget(p)
         p.deleteLater()
         self.bar.setVisible(self.bar.count() > 1)
-        if scheme(p.fs) == "arc":
+        if scheme(p.fs) in ("arc", "list"):
             QTimer.singleShot(0, self.main.gc_archives)
 
     def close_others(self, i):
@@ -1073,7 +1078,7 @@ class PanelSide(QWidget):
         self.bar.setTabToolTip(i, p.uri())
         self.bar.setTabIcon(i, QIcon() if p.fs.local else
                             self.main.db_icons()["db"] if scheme(p.fs) == "db" else
-                            self.main.icons.for_file(p.fs.outer_path, 0o100644) if scheme(p.fs) == "arc" else
+                            self.main.icons.for_file(p.fs.outer_path, 0o100644) if scheme(p.fs) in ("arc", "list") else
                             self.main.remote_icon())
         self.bar.update()                         # перерисовать подложку
 
@@ -1217,6 +1222,8 @@ class MainWindow(QMainWindow):
         self._shortcut("F1", self.op_db_schema)
         # Ctrl+R — как в TC: перечитать активную панель (на сервере — в фоне, курсор и пометки сохраняются)
         self._shortcut("Ctrl+R", lambda: self.active.reload())
+        self._shortcut("Alt+F7", self.op_search)
+        self._shortcut("Ctrl+F7", self.op_search)   # Alt+F7 часто занят рабочим столом («переместить окно»)
         self._shortcut("Shift+Return", self.op_open_external)
         self._shortcut("Shift+Enter", self.op_open_external)
 
@@ -1275,6 +1282,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Команды")
         add(m, "&Терминал", self.op_terminal)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
+        add(m, "&Поиск файлов…", self.op_search, "Ctrl+F7")
         add(m, "&Закладки…", self.op_bookmarks, "Ctrl+D")
         add(m, "П&оменять панели местами", self.op_swap, "Ctrl+U")
         m = mb.addMenu("&Сеть")
@@ -1547,9 +1555,13 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("F4 в панели базы — составной ключ: зайди в таблицу, "
                                              "пометь поля пробелом и нажми F4", 5000)
             return
+        it = self.active.tree.currentItem()
+        if scheme(self.active.fs) == "list":   # список — это настоящие файлы: править их можно
+            if it and not it.data(0, ROLE_ISDIR) and it.data(0, ROLE_SORT) != "..":
+                self.open_in_editor(LOCAL, it.data(0, ROLE_PATH))
+            return
         if not self.files_only("Редактирование"):
             return
-        it = self.active.tree.currentItem()
         if it and not it.data(0, ROLE_ISDIR):
             self.open_in_editor(self.active.fs, it.data(0, ROLE_PATH))
 
@@ -1600,8 +1612,8 @@ class MainWindow(QMainWindow):
         """Терминал в каталоге активной панели; для панели на сервере — ssh туда же."""
         if not self.files_only("Терминал"):
             return
-        if scheme(self.active.fs) == "arc":
-            self.statusBar().showMessage("Внутри архива терминал не открыть — выйди из него («..»)", 5000)
+        if scheme(self.active.fs) in ("arc", "list"):
+            self.statusBar().showMessage("Здесь терминал не открыть (архив или список) — выйди из него («..»)", 5000)
             return
         a = self.active
         try:
@@ -1626,6 +1638,8 @@ class MainWindow(QMainWindow):
             return
         path, title = it.data(0, ROLE_PATH), None
         fs = self.active.fs
+        if scheme(fs) == "list":                # в списке — настоящие файлы на диске
+            fs = LOCAL
         if not fs.local:                       # с сервера — смотрим временную копию
             size = it.data(COL_SIZE, ROLE_SORT) or 0
             if size > 200 << 20 and QMessageBox.question(
@@ -1711,6 +1725,28 @@ class MainWindow(QMainWindow):
                                      rmtime=e.mtime, rsize=e.size)
         return local
 
+    # ---------- Alt+F7: поиск ----------
+    def op_search(self):
+        if scheme(self.active.fs) == "db":
+            self.statusBar().showMessage("Поиск файлов — в файловой панели (в базе данных файлов нет)", 5000)
+            return
+        if getattr(self, "search_window", None) is None:
+            from search_dialog import SearchWindow
+            self.search_window = SearchWindow(self)
+        self.search_window.open_for(self.active)
+
+    def reveal(self, fs, path, enter_dir=False):
+        """Показать файл в активной панели: перейти в его каталог, курсор на нём, окно — вперёд.
+        enter_dir — для каталога: зайти в него самого."""
+        if enter_dir:
+            self.active.load(path, fs=fs)
+        else:
+            parent = posixpath.dirname(path.rstrip("/")) or "/"
+            self.active.load(parent, select=posixpath.basename(path.rstrip("/")), fs=fs)
+        self.raise_()
+        self.activateWindow()
+        self.active.tree.setFocus()
+
     # ---------- правая кнопка: меню файла ----------
     def show_context_menu(self, panel, item, global_pos):
         m = self.build_context_menu(panel, item)
@@ -1729,7 +1765,10 @@ class MainWindow(QMainWindow):
         on_file = item is not None and item.data(0, ROLE_SORT) != ".."
         if not db:
             if on_file:
-                m.addAction("&Открыть\tEnter", lambda: panel.enter(item))
+                in_list = scheme(panel.fs) == "list" and panel.path == "/"
+                m.addAction("Перейти к &файлу\tEnter" if in_list else "&Открыть\tEnter", lambda: panel.enter(item))
+                if listfs.is_list_file(posixpath.basename(item.data(0, ROLE_PATH) or "")):
+                    m.addAction("Открыть &список", lambda: self.open_list(panel, item.data(0, ROLE_PATH)))
                 m.addSeparator()
                 m.addAction("&Копировать", lambda: self.clip_put(panel, cut=False))
                 a = m.addAction("&Вырезать", lambda: self.clip_put(panel, cut=True))
@@ -1759,17 +1798,21 @@ class MainWindow(QMainWindow):
         paths = panel.selected_paths()
         if not paths:
             return
-        self.file_clip = {"fs": panel.fs, "paths": list(paths), "cut": cut}
+        if cut and getattr(panel.fs, "readonly", False):   # архив, список — только чтение: вырезать = копировать
+            cut = False
+            self.statusBar().showMessage("Только чтение — в буфер положено как копия", 5000)
+        fs = LOCAL if scheme(panel.fs) == "list" else panel.fs   # список — это настоящие файлы на диске
+        self.file_clip = {"fs": fs, "paths": list(paths), "cut": cut}
         md = QMimeData()
         token = f"{id(self.file_clip)}"
         md.setData(self.CLIP_MIME, token.encode())
         self._clip_token = token
-        if panel.fs.local:                         # для Nautilus, Dolphin, Thunar и т.п.
+        if fs.local:                               # для Nautilus, Dolphin, Thunar и т.п.
             md.setUrls([QUrl.fromLocalFile(p) for p in paths])
             md.setData("x-special/gnome-copied-files",
                        (("cut" if cut else "copy") + "\n" +
                         "\n".join(QUrl.fromLocalFile(p).toString(QUrl.FullyEncoded) for p in paths)).encode())
-        md.setText("\n".join(panel.fs.uri(p) for p in paths))
+        md.setText("\n".join(fs.uri(p) for p in paths))
         QApplication.clipboard().setMimeData(md)
         verb = "Вырезано" if cut else "Скопировано"
         self.statusBar().showMessage(f"{verb} в буфер: {self.describe(paths)} — «Вставить» в нужной папке", 5000)
@@ -1842,6 +1885,9 @@ class MainWindow(QMainWindow):
     def open_file(self, panel, path):
         """Enter / двойной клик по файлу."""
         if self.plugins.try_open(panel, path):
+            return
+        if listfs.is_list_file(posixpath.basename(path)):
+            self.open_list(panel, path)
             return
         fmt = self.plugins.archive_format(posixpath.basename(path))
         if fmt is not None:
@@ -1919,6 +1965,46 @@ class MainWindow(QMainWindow):
         afs.local_copy = local_copy
         REGISTRY.add(afs.prefix, afs)
         return afs
+
+    # ---------- списки файлов (.list.csv и «поиск — в панель») ----------
+    def open_list(self, panel, path):
+        """Открыть .list.csv как каталог (только локальные пути из списка)."""
+        prefix = "list:" + panel.fs.uri(path) + "#"
+        lfs = REGISTRY.find(prefix)
+        if not (isinstance(lfs, listfs.ListFS) and not lfs.closed):
+            try:
+                with panel.fs.open_read(path) as f:
+                    data = f.read(64 << 20)
+                paths, skipped = listfs.read_list(data.decode("utf-8", errors="replace"))
+                lfs = listfs.ListFS(paths, panel.fs, path, posixpath.basename(path))
+            except (OSError, ValueError) as e:
+                QMessageBox.warning(self, "Список файлов", f"Не открыть {panel.fs.uri(path)}:\n\n"
+                                    f"{getattr(e, 'strerror', None) or e}")
+                return False
+            lfs.skipped["other"] = 0
+            lfs.not_local = skipped
+            REGISTRY.add(lfs.prefix, lfs)
+        panel.load("/", fs=lfs)
+        self.list_status(lfs)
+        return True
+
+    def show_list(self, paths, where_fs, where, title):
+        """Результаты поиска — в активную панель как список (без файла)."""
+        self._list_seq = getattr(self, "_list_seq", 0) + 1
+        lfs = listfs.ListFS(paths, where_fs, posixpath.join(where, title), title,
+                            key=f"{title} {self._list_seq}")
+        lfs.not_local = 0
+        REGISTRY.add(lfs.prefix, lfs)
+        self.active.load("/", fs=lfs)
+        self.list_status(lfs)
+
+    def list_status(self, lfs):
+        msg = (f"Список «{lfs.title}»: {lfs.count} — Enter: перейти к файлу, F3, F4, F5 — скопировать; "
+               "удалять и перемещать отсюда нельзя")
+        extra = [x for x in (lfs.skipped_text(), f"не локальных путей: {lfs.not_local}" if lfs.not_local else "") if x]
+        if extra:
+            msg += "; " + ", ".join(extra)
+        self.statusBar().showMessage(msg, 10000)
 
     def archive_status(self, afs):
         msg = f"{afs.title}: {afs.count} файл(ов), только чтение — F5 скопирует наружу"

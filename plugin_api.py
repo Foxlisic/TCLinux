@@ -26,7 +26,7 @@ API_VERSION = 5
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
-    "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
+    "F1", "F3", "F4", "F5", "F6", "F7", "F8", "Alt+F7", "Ctrl+F7", "Shift+F4", "Shift+F6", "Shift+F8", "Alt+F4",
     "Ctrl+B", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
     "Ctrl+T", "Ctrl+U", "Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Up", "Ctrl+Shift+Up",
     "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Backspace", "Insert", "Delete",
@@ -256,7 +256,8 @@ class Context:
         self.is_local: bool = p.fs.local              # True — local disk
         scheme = getattr(p.fs, "scheme", "")
         # [API 2] "local", "sftp", "archive" (read-only folder inside an archive) or "db"
-        self.kind: str = "local" if p.fs.local else {"sftp": "sftp", "arc": "archive", "db": "db"}.get(scheme, scheme)
+        self.kind: str = "local" if p.fs.local else {"sftp": "sftp", "arc": "archive", "list": "archive",
+                                                     "db": "db"}.get(scheme, scheme)
         self.readonly: bool = bool(getattr(p.fs, "readonly", False))   # [API 2] nothing can be written here
         self.host: str | None = getattr(p.fs, "alias", None) if self.kind == "sftp" else None
         self.uri: str = p.fs.uri(p.path)              # "/home/me/x" or "sftp://srv/var/www"

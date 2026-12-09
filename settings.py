@@ -31,9 +31,12 @@ DEFAULTS = {
     "theme": "system",               # оформление: system — как в системе, light, dark
     "icons": "theme",                # theme — системная тема, badges — цветные метки
     "window": {"maximized": False, "width": 1100, "height": 700},
-    "bookmarks": [],
+    "bookmarks": [],                 # [{"name": ..., "path": ...}]
     "plugins": {},                   # {id: включён ли} — нет записи: встроенный включён, свой выключен
-    "plugin_data": {},               # {id: {…}} — настройки плагинов (Context.get/set)                 # [{"name": ..., "path": ...}]
+    "plugin_data": {},               # {id: {…}} — настройки плагинов (Context.get/set)
+    "search": {"masks_history": [], "text_history": [], "exclude": ".git;node_modules", "subdirs": True,
+               "case": False, "regex": False, "hidden": True, "binary": False,
+               "list_dir": ""},          # Alt+F7; list_dir — куда сохранять списки (.list.csv)
     # вкладки: name "" — имя берётся из каталога и меняется вместе с ним
     "tabs": {"left": [], "right": [], "left_current": 0, "right_current": 0},
 }
