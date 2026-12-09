@@ -37,6 +37,7 @@ from icons import Icons
 import arcfs
 import arcwrite
 import listfs
+import search
 import plugin_api
 import menukeys
 from arcfs import ArchiveFS
@@ -528,6 +529,46 @@ class FilePanel(QFrame):
             self.tree.setCurrentItem(below)
         self.update_status()
 
+    # ---------- выделение группами (как в TC: Num+ / Num- / Num* / Ctrl+A) ----------
+    def _items(self):
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            if it.data(0, ROLE_SORT) != "..":
+                yield it
+
+    def _set_marks(self, fn):
+        """fn(item, is_dir, marked) -> True/False — новая пометка элемента."""
+        for it in self._items():
+            p = it.data(0, ROLE_PATH)
+            on = bool(fn(it, bool(it.data(0, ROLE_ISDIR)), p in self.marked))
+            if on != (p in self.marked):
+                (self.marked.add if on else self.marked.discard)(p)
+                self._paint(it)
+        self.update_status()
+
+    def mark_all(self, on=True):
+        """Ctrl+A / Ctrl+Num+ — всё (и папки); Ctrl+Num- — снять всё."""
+        self._set_marks(lambda it, d, m: on)
+
+    def invert_marks(self):
+        """Num* — как в TC: файлы инвертируются, папки — нет (пометки на папках остаются как были).
+        Ничего не помечено — значит, выделить все файлы."""
+        self._set_marks(lambda it, d, m: m if d else not m)
+
+    def mark_mask(self, mask: str, on: bool):
+        """Num+ / Num-: маски через «;» — файлы; маска с «/» на конце — папки («src/», «*/» — все)."""
+        parts = [x.strip() for x in re.split(r"[;,]", mask or "") if x.strip()]
+        files = [x for x in parts if not x.endswith("/")]
+        dirs = [x.rstrip("/") or "*" for x in parts if x.endswith("/")]
+        fmatch = search.compile_masks(";".join("*" if x == "*.*" else x for x in files), False) if files else None
+        dmatch = search.compile_masks(";".join(dirs), False) if dirs else None
+
+        def fn(it, is_dir, marked):
+            name = posixpath.basename(it.data(0, ROLE_PATH))
+            m = dmatch if is_dir else fmatch
+            return on if m is not None and m(name) else marked
+        self._set_marks(fn)
+
     def _apply_font(self, font: QFont):
         self.tree.setFont(font)
         h = QFontMetrics(font).height()
@@ -701,6 +742,19 @@ class FilePanel(QFrame):
                 return True
             if k in (Qt.Key_Insert, Qt.Key_Space):
                 self.toggle_mark()
+                return True
+            keypad = bool(ev.modifiers() & Qt.KeypadModifier)
+            if keypad and k == Qt.Key_Asterisk and not ctrl:
+                self.invert_marks()
+                return True
+            if keypad and k in (Qt.Key_Plus, Qt.Key_Minus):
+                if ctrl:
+                    self.mark_all(k == Qt.Key_Plus)
+                else:
+                    self.window().op_mark_mask(k == Qt.Key_Plus)
+                return True
+            if ctrl and k == Qt.Key_A and not ev.modifiers() & (Qt.ShiftModifier | Qt.AltModifier):
+                self.mark_all(True)
                 return True
             if not ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier) and (
                     k in (Qt.Key_QuoteLeft, Qt.Key_AsciiTilde) or ev.text() in ("`", "~", "ё", "Ё")):
@@ -1283,7 +1337,12 @@ class MainWindow(QMainWindow):
         add(m, "Удалить &навсегда…", lambda: self.op_delete(permanent=True), "Shift+F8")
         m.addSeparator()
         add(m, "В&ыход", self.close, "Alt+F4")
-        mb.addMenu("&Выделение").setEnabled(False)
+        m = mb.addMenu("&Выделение")
+        add(m, "&Выделить группу…\tNum +", lambda: self.op_mark_mask(True))
+        add(m, "&Снять выделение с группы…\tNum −", lambda: self.op_mark_mask(False))
+        add(m, "Выделить &всё\tCtrl+A", lambda: self.active.mark_all(True))
+        add(m, "Сн&ять всё\tCtrl+Num −", lambda: self.active.mark_all(False))
+        add(m, "&Инвертировать (файлы)\tNum *", lambda: self.active.invert_marks())
         m = mb.addMenu("&Команды")
         add(m, "&Терминал", self.op_terminal)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
@@ -1733,6 +1792,16 @@ class MainWindow(QMainWindow):
                                      lmtime=os.stat(local).st_mtime_ns, pending=None,
                                      rmtime=e.mtime, rsize=e.size)
         return local
+
+    # ---------- Num+ / Num-: выделение по маске ----------
+    def op_mark_mask(self, on: bool):
+        last = getattr(self, "_mark_mask", "*.*")
+        mask = self.ask_text("Выделить группу" if on else "Снять выделение с группы",
+                             "Маска (через «;»; *.* — все файлы; с «/» на конце — папки: src/, */):", last)
+        if not mask:
+            return
+        self._mark_mask = mask
+        self.active.mark_mask(mask, on)
 
     # ---------- Alt+F7: поиск ----------
     def op_search(self):
