@@ -101,7 +101,7 @@ The right-click menu puts the cursor on the clicked item first (marks are kept),
 
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
-  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Alt+F5`, `Ctrl+F5`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Alt+F4`,
+  plugin manager shows a warning): `F1 F3 F4 F5 F6 F7 F8`, `Alt+F5`, `Ctrl+F5`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Ctrl+M`, `Alt+F4`,
   `Ctrl+B C D F H L R T U V W X`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.

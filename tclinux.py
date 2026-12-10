@@ -1272,6 +1272,7 @@ class MainWindow(QMainWindow):
                 self._shortcut(key, fn)
         self._shortcut("Shift+F4", self.op_new_file)
         self._shortcut("Shift+F6", self.op_rename)
+        self._shortcut("Ctrl+M", self.op_multirename)
         self._shortcut("Shift+F8", lambda: self.op_delete(permanent=True))
         self._shortcut("Ctrl+W", lambda: self.active.side.close_tab(self.active.side.bar.currentIndex()))
         self._shortcut("Ctrl+U", self.op_swap)
@@ -1332,6 +1333,7 @@ class MainWindow(QMainWindow):
         add(m, "П&еремещение…", lambda: self.op_transfer(move=True), "F6")
         add(m, "У&паковать…", self.op_pack, "Alt+F5")
         add(m, "Переименов&ать…", self.op_rename, "Shift+F6")
+        add(m, "&Групповое переименование…", self.op_multirename, "Ctrl+M")
         add(m, "Создать &каталог…", self.op_mkdir, "F7")
         add(m, "&Удалить в корзину…", self.op_delete, "F8")
         add(m, "Удалить &навсегда…", lambda: self.op_delete(permanent=True), "Shift+F8")
@@ -1861,6 +1863,7 @@ class MainWindow(QMainWindow):
             if on_file:
                 m.addAction("У&паковать…\tAlt+F5", self.op_pack)
                 a = m.addAction("&Переименовать…\tShift+F6", self.op_rename)
+                m.addAction("&Групповое переименование…\tCtrl+M", self.op_multirename).setEnabled(not ro)
                 a.setEnabled(not ro)
                 a = m.addAction("&Удалить…\tF8", self.op_delete)
                 a.setEnabled(not ro)
@@ -2911,6 +2914,69 @@ class MainWindow(QMainWindow):
         if new and new != old:
             self.active.marked.clear()          # переименовываем только файл под курсором
             self.op_transfer(move=True, target=new)
+
+    # ---------- Ctrl+M: групповое переименование ----------
+    def op_multirename(self):
+        import renamer
+        from rename_dialog import RenameDialog
+        if not self.files_only("Групповое переименование"):
+            return
+        if scheme(self.active.fs) == "list":
+            self.statusBar().showMessage("В списке файлов переименовывать нельзя — открой папку (Enter)", 6000)
+            return
+        a = self.active
+        fs, folder = a.fs, a.path
+        paths = a.selected_paths()
+        last = getattr(self, "last_rename", None)
+        can_undo = bool(last and last["fs"] is fs)           # откат — на той же ФС, где переименовали
+        if not paths and not can_undo:
+            return
+        try:
+            listing = {e.name: e for e in fs.listdir(folder)}
+        except OSError as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось прочитать папку:\n{a.uri()}\n\n{e.strerror or e}")
+            return
+        items = []
+        for p in paths:
+            e = listing.get(posixpath.basename(p))
+            items.append(renamer.Item(p, bool(e and e.is_dir and not e.is_link), e.mtime if e else 0))
+        saved = dict(self.settings.get("multirename") or {})
+        dlg = RenameDialog(self, items, set(listing), saved, can_undo, a.uri())
+        if dlg.exec() != QDialog.Accepted:
+            self.settings["multirename"] = dlg.saved()
+            self.save_settings()
+            return
+        self.settings["multirename"] = dlg.saved()
+        self.save_settings()
+        if dlg.want_undo:
+            n, err = self.bg("Откат переименования", lambda ui: renamer.undo(last["fs"], last["steps"]))
+            if err:
+                QMessageBox.warning(self, "Откат переименования", err)
+            else:
+                self.last_rename = None
+                self.statusBar().showMessage(f"Откатено: {n}", 6000)
+            a.reload()
+            self.other().reload()
+            return
+
+        def work(ui):
+            ui.begin("Переименование", len(items))
+            try:
+                return renamer.apply(fs, items, lambda d, t: ui.progress("Переименование", d, t))
+            finally:
+                ui.end()
+        n, err, undo_steps = self.bg("Переименование", work)
+        if err:
+            QMessageBox.warning(self, "Групповое переименование", err)
+        else:
+            self.last_rename = {"fs": fs, "steps": undo_steps}
+            self.statusBar().showMessage(f"Переименовано: {n}. Передумал — Ctrl+M → «Откатить последнее»", 8000)
+        # пометки и курсор — на те же файлы под новыми именами
+        moved = {it.old: it.new for it in items if it.changed} if not err else {}
+        cur = a.current_path()
+        a.marked = {moved.get(p, p) for p in paths} if len(paths) > 1 else set()
+        a.load(folder, select=posixpath.basename(moved.get(cur, cur)) if cur else None, keep_marks=True)
+        self.other().reload()
 
     # ---------- F7 ----------
     def op_mkdir(self):

@@ -34,6 +34,7 @@ DEFAULTS = {
     "bookmarks": [],                 # [{"name": ..., "path": ...}]
     "plugins": {},                   # {id: включён ли} — нет записи: встроенный включён, свой выключен
     "plugin_data": {},               # {id: {…}} — настройки плагинов (Context.get/set)
+    "multirename": {},               # Ctrl+M: последние маски, поиск/замена, счётчик
     "pack_format": ".zip",           # Alt+F5: формат по умолчанию (последний выбранный)
     "search": {"masks_history": [], "text_history": [], "exclude": ".git;node_modules", "subdirs": True,
                "case": False, "regex": False, "hidden": True, "binary": False,
