@@ -60,6 +60,12 @@ class SftpFS(FS):
         return Entry(posixpath.basename(path) or "/", path, a.st_mode or 0, a.st_size or 0,
                      a.st_mtime or 0, a.st_atime or 0, is_link)
 
+    def open_walker(self):
+        """Отдельный SFTP-канал того же соединения — для долгих обходов (размер папки):
+        не держит self.lock, GUI и копирование в это время работают. Закрыть — .close()."""
+        with self.lock:
+            return self.client.open_sftp()
+
     # --- чтение ---
     @_net
     def listdir(self, path):

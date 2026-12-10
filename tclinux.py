@@ -36,6 +36,7 @@ from tunnel import Tunnel
 from icons import Icons
 import arcfs
 import arcwrite
+import dirsize
 import listfs
 import search
 import plugin_api
@@ -49,7 +50,7 @@ from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh
 from settings_dialog import SettingsDialog
 from viewer import ViewerWindow
 
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence,
                            QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (
@@ -163,6 +164,8 @@ ROLE_PATH = Qt.UserRole
 ROLE_ISDIR = Qt.UserRole + 1
 ROLE_SORT = Qt.UserRole + 2
 ROLE_WRITABLE = Qt.UserRole + 3
+ROLE_LINK = Qt.UserRole + 5            # это символическая ссылка (на папку — Alt+Shift+Enter её не считает)
+ROLE_DIRSIZE = Qt.UserRole + 4         # посчитанный размер папки (Space) — для итогов в строке состояния
 ROLE_STATUS = Qt.UserRole + 20          # пометка от плагина (panel_status): "modified", "untracked"…
 
 
@@ -442,12 +445,18 @@ class FilePanel(QFrame):
         it.setIcon(COL_NAME, self.icons.folder if is_dir else self.icons.for_file(name, e.mode))
         it.setData(0, ROLE_PATH, e.path)
         it.setData(0, ROLE_ISDIR, is_dir)
+        it.setData(0, ROLE_LINK, bool(e.is_link))
         it.setData(COL_NAME, ROLE_SORT, name.lower())
         it.setData(COL_EXT, ROLE_SORT, ext.lower())
         it.setData(COL_SIZE, ROLE_SORT, size_key)
         it.setData(COL_DATE, ROLE_SORT, e.mtime)
         it.setData(COL_ATTR, ROLE_SORT, attr_string(e.mode))
         it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
+        sizer = getattr(self.window(), "sizer", None)
+        if is_dir and sizer is not None:
+            res = sizer.get(self.size_fs(), e.path)
+            if res is not None:
+                self._apply_size(it, res, queued=not res.done)
         if is_dir:
             f = QFont(self.tree.font())
             f.setBold(True)
@@ -514,11 +523,13 @@ class FilePanel(QFrame):
             old = posixpath.basename(self.path)
             self.load(posixpath.dirname(self.path), select=old)
 
-    def toggle_mark(self):
+    def toggle_mark(self, size=False):
         it = self.tree.currentItem()
         if not it or it.data(0, ROLE_SORT) == "..":
             return
         p = it.data(0, ROLE_PATH)
+        if size and it.data(0, ROLE_ISDIR):
+            self.request_size(p)
         if p in self.marked:
             self.marked.discard(p)
         else:
@@ -528,6 +539,67 @@ class FilePanel(QFrame):
         if below:
             self.tree.setCurrentItem(below)
         self.update_status()
+
+    # ---------- размер папок (Space, Alt+Shift+Enter) ----------
+    def size_fs(self):
+        """В какой ФС считать: в списке файлов — это настоящие файлы на диске."""
+        return LOCAL if scheme(self.fs) == "list" else self.fs
+
+    def request_size(self, path):
+        w = self.window()
+        if getattr(w, "sizer", None) is None or scheme(self.fs) == "db":
+            return
+        if w.sizer.request(self.size_fs(), path):
+            self.show_dir_size(path, None)
+        w.size_status()
+
+    def size_all(self):
+        n = 0
+        for it in self._items():
+            # ссылки на папки — только явно (Space): за ними бывает /usr или весь диск
+            if it.data(0, ROLE_ISDIR) and not it.data(0, ROLE_LINK):
+                self.request_size(it.data(0, ROLE_PATH))
+                n += 1
+        if not n:
+            self.window().statusBar().showMessage("Папок здесь нет", 3000)
+
+    def show_dir_size(self, path, res):
+        """res: None — в очереди; Result — промежуточный или итог."""
+        for it in self._items():
+            if it.data(0, ROLE_PATH) != path:
+                continue
+            self._apply_size(it, res, queued=res is None)
+            self.update_status()
+            return
+
+    def _apply_size(self, it, res, queued=False):
+        if queued:
+            it.setText(COL_SIZE, "…")
+            it.setToolTip(COL_SIZE, "В очереди на подсчёт (Esc — остановить)")
+            return
+        if res is None:
+            return
+        info = f"файлов: {res.files:,}, папок: {res.dirs:,}".replace(",", " ")
+        if res.errors:
+            info += f"\nне прочитано (нет прав): {res.errors}"
+        if res.skipped_mounts:
+            info += f"\nдругие файловые системы не считались: {res.skipped_mounts}"
+        if res.error:
+            it.setText(COL_SIZE, "<DIR>")
+            it.setToolTip(COL_SIZE, f"Не посчитать: {res.error}")
+            it.setData(0, ROLE_DIRSIZE, None)
+        elif res.cancelled:
+            it.setText(COL_SIZE, "<DIR>")
+            it.setToolTip(COL_SIZE, "Подсчёт остановлен")
+            it.setData(0, ROLE_DIRSIZE, None)
+        elif not res.done:
+            it.setText(COL_SIZE, "≈" + human_size(res.size) + "…")
+            it.setToolTip(COL_SIZE, "Считаю… " + info)
+        else:
+            it.setText(COL_SIZE, human_size(res.size) + (" !" if res.errors else ""))
+            it.setToolTip(COL_SIZE, info)
+            it.setData(0, ROLE_DIRSIZE, res.size)
+            it.setData(COL_SIZE, ROLE_SORT, res.size)
 
     # ---------- выделение группами (как в TC: Num+ / Num- / Num* / Ctrl+A) ----------
     def _items(self):
@@ -644,6 +716,10 @@ class FilePanel(QFrame):
             if it.data(0, ROLE_ISDIR):
                 dirs += 1
                 mdirs += p in self.marked
+                ds = it.data(0, ROLE_DIRSIZE)
+                if ds:
+                    total += ds
+                    msize += ds if p in self.marked else 0
             else:
                 files += 1
                 sz = it.data(COL_SIZE, ROLE_SORT)
@@ -734,14 +810,25 @@ class FilePanel(QFrame):
             if k in (Qt.Key_Return, Qt.Key_Enter) and ev.modifiers() & Qt.ControlModifier:
                 self.window().a_hidden.trigger()
                 return True
+            mods = ev.modifiers()
+            if k in (Qt.Key_Return, Qt.Key_Enter) and mods & Qt.AltModifier and mods & Qt.ShiftModifier:
+                self.size_all()                            # Alt+Shift+Enter — размеры всех папок (как в TC)
+                return True
             if k in (Qt.Key_Return, Qt.Key_Enter):
                 self.enter()
                 return True
             if k == Qt.Key_Backspace:
                 self.go_up()
                 return True
-            if k in (Qt.Key_Insert, Qt.Key_Space):
+            if k == Qt.Key_Insert:
                 self.toggle_mark()
+                return True
+            if k == Qt.Key_Space:
+                self.toggle_mark(size=True)                # на папке — ещё и посчитать размер (в фоне)
+                return True
+            if k == Qt.Key_Escape and not mods and getattr(self.window(), "sizer", None) is not None \
+                    and self.window().sizer.busy():
+                self.window().stop_sizes()
                 return True
             keypad = bool(ev.modifiers() & Qt.KeypadModifier)
             if keypad and k == Qt.Key_Asterisk and not ctrl:
@@ -1195,6 +1282,11 @@ def ask_overwrite_dialog(parent, src, dst, s, d):
     return fileops.CANCEL               # закрыли крестиком
 
 
+class _SizeBridge(QObject):
+    """Рабочий поток подсчёта -> окно (Qt сам доставит сигнал в поток окна)."""
+    updated = Signal(object, str, object)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, left: str | None, right: str | None, settings: Settings):
         super().__init__()
@@ -1211,6 +1303,10 @@ class MainWindow(QMainWindow):
         self.tunnels = {}
         self.icons = Icons(settings["icons"])
         self.setWindowTitle("TCLinux")
+        # размер папок (Space): очередь в фоне, итоги — сигналом в поток окна
+        self._size_bridge = _SizeBridge()
+        self._size_bridge.updated.connect(self._size_updated)
+        self.sizer = dirsize.Sizer(lambda fs, path, res: self._size_bridge.updated.emit(fs, path, res))
 
         self._build_menu()
         self._build_toolbar()
@@ -1349,6 +1445,9 @@ class MainWindow(QMainWindow):
         add(m, "&Терминал", self.op_terminal)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
         add(m, "&Поиск файлов…", self.op_search, "Ctrl+F7")
+        add(m, "Размеры &всех папок", self.op_size_all, "Alt+Shift+Enter")
+        add(m, "Син&хронизировать каталоги…", self.op_sync)
+        add(m, "&Остановить подсчёт размеров", self.stop_sizes, "Esc")
         add(m, "&Закладки…", self.op_bookmarks, "Ctrl+D")
         add(m, "П&оменять панели местами", self.op_swap, "Ctrl+U")
         m = mb.addMenu("&Сеть")
@@ -2844,7 +2943,50 @@ class MainWindow(QMainWindow):
         v = d.textValue().strip()
         return v if v or allow_empty else None
 
+    # ---------- размер папок ----------
+    def _size_updated(self, fs, path, res):
+        parent = posixpath.dirname(path.rstrip("/")) or "/"
+        for p in self.all_panels():
+            if scheme(p.fs) != "db" and p.size_fs() is fs and p.path == parent:
+                p.show_dir_size(path, res)
+        if res.done:
+            self.size_status(fs, path, res)
+
+    def size_status(self, fs=None, path=None, res=None):
+        left = self.sizer.busy()
+        if res is not None and not left and not res.cancelled and not res.error:
+            name = posixpath.basename(path.rstrip("/")) or path
+            self.statusBar().showMessage(f"[{name}]: {human_size(res.size)} — файлов {res.files:,}, "
+                                         f"папок {res.dirs:,}".replace(",", " "), 8000)
+        elif left:
+            self.statusBar().showMessage(f"Считаю размер папок: {left} (Esc — остановить)")
+        elif res is not None and res.cancelled:
+            self.statusBar().showMessage("Подсчёт размеров остановлен", 4000)
+
+    def stop_sizes(self):
+        self.sizer.stop()
+        self.statusBar().showMessage("Останавливаю подсчёт размеров…", 3000)
+
+    def op_sync(self):
+        from sync_dialog import SyncDialog
+        sides = []
+        for panel in (self.lside.current(), self.rside.current()):
+            if scheme(panel.fs) in ("db", "list"):
+                QMessageBox.warning(self, "Синхронизация", "Синхронизировать можно папки на диске, на сервере "
+                                    "или в архиве (как источник) — не базу и не список файлов.")
+                return
+            sides.append((panel.fs, panel.path))
+        st = dict(self.settings.get("sync") or {})
+        dlg = SyncDialog(self, sides[0][0], sides[0][1], sides[1][0], sides[1][1], st)
+        dlg.exec()
+        self.settings["sync"] = dlg.saved()
+        self.save_settings()
+
+    def op_size_all(self):
+        self.active.size_all()
+
     def after_op(self, errors):
+        self.sizer.forget()                 # что-то скопировали/удалили — посчитанные размеры устарели
         self.active.marked.clear()          # как в TC: обработанное разотмечается
         self.refresh()
         if errors:
