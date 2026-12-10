@@ -41,7 +41,7 @@ class StateDialog(QDialog):
         self.tree.itemDoubleClicked.connect(self._show_diff)
         lay.addWidget(self.tree, 1)
         hint = QLabel("Галочка — файл пойдёт в следующий коммит. Снятая галочка в «Добавлено» — убрать "
-                      "из коммита (файл на диске не меняется). Двойной щелчок — изменения файла.")
+                      "из коммита (файл на диске не меняется). Двойной щелчок — изменения файла. Ctrl+Enter — коммит.")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color:{ctx.color('hint')};")
         lay.addWidget(hint)
@@ -52,6 +52,7 @@ class StateDialog(QDialog):
         self.apply_btn = bb.addButton("&Добавить в коммит", QDialogButtonBox.AcceptRole)
         self.apply_btn.setDefault(True)
         self.commit_btn = bb.addButton("&Коммит…", QDialogButtonBox.ActionRole)
+        self.commit_btn.setToolTip("Ctrl+Enter")
         refresh = bb.addButton("&Обновить", QDialogButtonBox.ActionRole)
         close = bb.addButton("Закрыть", QDialogButtonBox.RejectRole)
         self.apply_btn.clicked.connect(self.apply)
@@ -59,6 +60,8 @@ class StateDialog(QDialog):
         refresh.clicked.connect(self.reload)
         close.clicked.connect(self.reject)
         lay.addWidget(bb)
+        from . import ctrl_enter
+        ctrl_enter(self, lambda: self.commit_btn.isEnabled() and self.commit())
         self.tree.itemChanged.connect(self._changed)
         self.reload()
 

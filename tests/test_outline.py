@@ -379,6 +379,12 @@ JSON
     assert top == ["MAX_SIZE", "Hidden", "Foo", "top", "tail"], top
     assert "Структура (10)" == v.outline.windowTitle(), v.outline.windowTitle()
     foo = tree.topLevelItem(2)
+    # по умолчанию свёрнуто; у свёрнутых — (сколько внутри, только следующий уровень)
+    assert not foo.isExpanded() and foo.text(1) == "(3)" and tree.topLevelItem(0).text(1) == ""
+    foo.setExpanded(True)
+    assert foo.text(1) == "" and foo.child(1).text(1) == "(1)"
+    foo.setExpanded(False)
+    assert foo.text(1) == "(3)"
     run = foo.child(1)
     assert run.text(0) == "run" and "метод, строка 15" in run.toolTip(0)
     # клик — переход к строке, строка подсвечена, фокус остаётся в дереве
@@ -394,6 +400,12 @@ JSON
     cur = QTextCursor(v.code.document().findBlockByNumber(16))   # строка 17: внутри inner
     v.code.setTextCursor(cur)
     v.code.centerCursor()
+    v._outline_track()
+    assert tree.currentItem().text(0) == "Foo" and not foo.isExpanded()   # свёрнутое — не раскрываем
+    foo.setExpanded(True)
+    v._outline_track()
+    assert tree.currentItem().text(0) == "run"
+    run.setExpanded(True)
     v._outline_track()
     assert tree.currentItem().text(0) == "inner", tree.currentItem().text(0)
     # фильтр: остаются совпавшие и их родители

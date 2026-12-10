@@ -2,8 +2,8 @@
 подсветка символа, где сейчас текст. Откуда символы — решает viewer.py (плагины, заголовки md)."""
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import (QDockWidget, QLineEdit, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QDockWidget, QHeaderView, QLineEdit, QTreeWidget, QTreeWidgetItem,
+                               QTreeWidgetItemIterator, QVBoxLayout, QWidget)
 
 import outline
 from theme import C
@@ -79,6 +79,12 @@ class OutlineDock(QDockWidget):
         lay.addWidget(self.filter)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
+        self.tree.setColumnCount(2)                 # имя | (сколько внутри) — у свёрнутых
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.itemExpanded.connect(self._count_label)
+        self.tree.itemCollapsed.connect(self._count_label)
         self.tree.setUniformRowHeights(True)
         self.tree.setExpandsOnDoubleClick(False)
         self.tree.itemClicked.connect(lambda it, _c: self._go(it, False))
@@ -104,12 +110,18 @@ class OutlineDock(QDockWidget):
                 if s.get("detail"):
                     tip += f"\n{s['name']}{s['detail'] if s['detail'].startswith('(') else ' ' + s['detail']}"
                 it.setToolTip(0, tip)
+                it.setForeground(1, QColor(C.HINT))
+                it.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
                 self._by_id[id(s)] = it
                 (parent.addChild(it) if parent else self.tree.addTopLevelItem(it))
                 add(it, s["children"])
         self.tree.setUpdatesEnabled(False)
         add(None, tree)
-        self.tree.expandToDepth(1 if outline.count(tree) > 300 else 3)
+        self.tree.collapseAll()                     # по умолчанию свёрнуто, у свёрнутых — (число)
+        it = QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            self._count_label(it.value())
+            it += 1
         self.tree.setUpdatesEnabled(True)
         self.setWindowTitle(f"Структура ({outline.count(tree)})" if tree else "Структура")
         if not tree:
@@ -118,6 +130,12 @@ class OutlineDock(QDockWidget):
             self.tree.addTopLevelItem(it)
         if self.filter.text():
             self.apply_filter(self.filter.text())
+
+    @staticmethod
+    def _count_label(item):
+        """«(5)» — сколько внутри (только следующий уровень); у раскрытого — пусто."""
+        n = item.childCount()
+        item.setText(1, f"({n})" if n and not item.isExpanded() else "")
 
     def apply_filter(self, text):
         needle = text.strip().lower()
@@ -138,7 +156,11 @@ class OutlineDock(QDockWidget):
     # ---------- где сейчас текст ----------
     def mark_line(self, line: int):
         chain = outline.path_at(self.symbols, line)
-        item = self._by_id.get(id(chain[-1])) if chain else None
+        item = None
+        for s in chain:                             # глубже свёрнутого не лезем: свёрнутое не раскрываем
+            item = self._by_id.get(id(s))
+            if item is None or not item.isExpanded():
+                break
         if item is None or item is self.tree.currentItem():
             return
         self.tree.blockSignals(True)

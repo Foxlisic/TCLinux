@@ -243,7 +243,10 @@ def _remote_ok(ctx):
 
 
 def cmd_state(ctx):
-    """Окно «Состояние»: три группы с галочками, «Добавить в коммит», «Коммит…»."""
+    """Окно «Состояние»: три группы с галочками, «Добавить в коммит», «Коммит…».
+    На SFTP окна нет (git там на сервере) — Ctrl+I там делает pull."""
+    if ctx.kind == "sftp":
+        return cmd_pull(ctx)
     root = _repo_for(ctx)
     if root is None:
         return
@@ -478,18 +481,29 @@ def _commit_dialog(ctx, st, hook_note):
 
     bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     ok = bb.button(QDialogButtonBox.Ok)
-    ok.setText("Коммит")
+    ok.setText("Коммит  (Ctrl+Enter)")
     ok.setDefault(True)
     ok.setEnabled(False)
     msg.textChanged.connect(lambda: ok.setEnabled(bool(msg.toPlainText().strip())))
     bb.accepted.connect(dlg.accept)
     bb.rejected.connect(dlg.reject)
     lay.addWidget(bb)
+    ctrl_enter(dlg, lambda: ok.isEnabled() and dlg.accept())   # Enter в сообщении — новая строка
 
     if dlg.exec() != QDialog.Accepted:
         return None
     text = msg.toPlainText().strip()
     return (text, all_cb.isChecked()) if text else None
+
+
+def ctrl_enter(widget, fn):
+    """Ctrl+Enter (и на цифровом блоке) в окне — fn(). Работает и из поля ввода."""
+    from PySide6.QtGui import QKeySequence, QShortcut
+    from PySide6.QtCore import Qt
+    for key in ("Ctrl+Return", "Ctrl+Enter"):
+        sc = QShortcut(QKeySequence(key), widget)
+        sc.setContext(Qt.WindowShortcut)
+        sc.activated.connect(fn)
 
 
 def _branch_dialog(ctx, names, current):
@@ -543,7 +557,8 @@ def _panel_status(path):
 MENU = "G&IT"                                  # своё меню в главной строке, перед «Плагины»
 # эти команды есть и в меню правой кнопки — когда панель в git-репозитории
 _IN_CONTEXT = {"state", "diff", "add", "restore", "log"}
-_KEYS = {"state": "Ctrl+I"}                    # «Состояние» — самая частая
+# Ctrl+I — «Состояние» (на SSH-хосте его нет — там Ctrl+I делает pull), Ctrl+P — push
+_KEYS = {"state": "Ctrl+I", "push": "Ctrl+P"}
 
 
 def _in_repo(ctx):
@@ -558,8 +573,9 @@ def _remote_visible(ctx):
 
 # кнопки на панели инструментов: команда -> (значок, подсказка, когда доступна)
 _TOOLBAR = {
-    "pull": ("icons/pull.svg", "git pull — получить изменения (в терминале)", _remote_visible),
-    "push": ("icons/push.svg", "git push — отправить коммиты (в терминале)", _remote_visible),
+    "pull": ("icons/pull.svg", "git pull — получить изменения (в терминале; на SSH-хосте — Ctrl+I)",
+             _remote_visible),
+    "push": ("icons/push.svg", "git push — отправить коммиты (в терминале) — Ctrl+P", _remote_visible),
     "diff": ("icons/diff.svg", "git diff — изменения выделенного или всего репозитория", _in_repo),
 }
 
