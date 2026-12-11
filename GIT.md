@@ -238,3 +238,21 @@ End with `print("git ok")`.
       shows nothing; F12 opens the chooser; diff opens in the viewer with highlighting; commit works;
       pull/push open a terminal
 - [ ] User-visible texts in Russian
+
+## 8. Branch export (plugin 1.6.0)
+
+Command `&Экспорт изменений веток…` (GIT menu, `F12` → `Э`): files added/changed on the current
+branch relative to another ref are written to a folder, keeping the directory structure.
+Logic in `gitcore.py` (`export_plan`, `export_files`, `export_target_error`, `parse_raw_diff`),
+window in `export_dialog.py`, tests in `tests/test_git_export.py`.
+
+- List: `diff --raw -z --no-abbrev --find-renames --no-ext-diff --no-textconv --ignore-submodules=all
+  <start> [HEAD]`, `<start>` = `merge-base <base> HEAD` (default, "since fork") or `<base>` itself
+  ("snapshots"); without `HEAD` — against the working tree. Base is checked with
+  `rev-parse --verify --end-of-options <base>^{commit}` (a name like `--exec=…` is not an option).
+- Content: `cat-file --filters HEAD:<path>` (as checkout would give; local filters are disabled by
+  `git_cmd`), symlinks — `cat-file blob` → `os.symlink`; mode `100755` → +x; `160000` (submodule),
+  `D`, `U` — not exported (deleted ones are listed to the user afterwards).
+- Target: absolute; not the repository root, not inside `.git`. Never write through a symlink:
+  an existing symlink at a file's place is removed first, and a parent directory that resolves outside
+  the target is an error.

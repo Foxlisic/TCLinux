@@ -4,9 +4,10 @@
 Всё, что касается git (командная строка, запуск, разбор, метки), — в gitcore.py (GIT.md §0).
 Qt импортируется внутри диалогов: без него работают и команды, и panel_status (удобно тестам).
 """
+import os
 import posixpath
 
-from plugin_api import STATUS_TAGS, PluginError, shell_join
+from plugin_api import STATUS_TAGS, Cancelled, PluginError, shell_join
 
 from . import gitcore as gc
 
@@ -256,6 +257,81 @@ def cmd_state(ctx):
     ctx.reload(both=True)
     if dlg.go_commit:
         cmd_commit(ctx)
+
+
+def cmd_export(ctx):
+    """Экспорт изменений веток: файлы, добавленные/изменённые на текущей ветке относительно другой,
+    — в папку со структурой каталогов (для выкладки, ревью, переноса)."""
+    root = _repo_for(ctx)
+    if root is None:
+        return
+    st = _status_of(root)
+    if st is None:
+        ctx.status("Не удалось прочитать состояние репозитория")
+        return
+    if st.initial:
+        ctx.status("В репозитории ещё нет коммитов")
+        return
+    current = f"detached {st.head_oid[:7]}" if st.detached else st.branch
+    try:
+        local, remote = gc.branch_refs(root)
+    except ValueError as e:
+        raise PluginError(f"git for-each-ref:\n\n{e}")
+    names = [n for n in local + remote if n != st.branch]
+    if not names:
+        ctx.status("Сравнивать не с чем: других веток нет")
+        return
+    base = gc.default_base(names, st.branch, ctx.get("export_base", ""))
+    target = ctx.get("export_dir", "")
+    if not target and ctx.other_path and os.path.isdir(ctx.other_path) and not gc.export_target_error(root, ctx.other_path):
+        target = ctx.other_path                          # как копирование в TC — в соседнюю панель
+    from .export_dialog import ExportDialog
+    dlg = ExportDialog(ctx, root, current, names, base, target,
+                       ctx.get("export_since_fork", True), ctx.get("export_worktree", False))
+    if not dlg.exec():
+        return
+    ctx.set("export_base", dlg.base)
+    ctx.set("export_dir", dlg.target)
+    ctx.set("export_since_fork", dlg.since_fork)
+    ctx.set("export_worktree", dlg.worktree)
+
+    items, target = dlg.items, dlg.target
+    existing = gc.export_existing(items, target) if os.path.isdir(target) else []
+    if existing:
+        text = f"В папке {target} уже есть файлы ({len(existing)}) — они будут перезаписаны:\n"
+        text += "\n".join(f"  {p}" for p in existing[:20])
+        if len(existing) > 20:
+            text += f"\n  … и ещё {len(existing) - 20}"
+        if not ctx.ask(text):
+            return
+
+    def work(p):
+        def step(label, done, total):
+            p.progress(label, done, total)
+        p.begin("Экспорт изменений", sum(1 for e in items if e.take))
+        return gc.export_files(root, items, target, dlg.worktree, step)
+
+    try:
+        n = ctx.run_bg("Экспорт изменений веток", work, progress=True)
+    except Cancelled:
+        ctx.reload(both=True)
+        ctx.status("Экспорт прерван — часть файлов уже выгружена")
+        return
+    except (ValueError, OSError) as e:
+        ctx.reload(both=True)
+        raise PluginError(f"Экспорт не завершён:\n\n{e}")
+    ctx.reload(both=True)
+    ctx.status(f"Выгружено: {n} — в {target}", 8000)
+    gone = [e.path for e in items if e.letter == "D"]
+    skipped = [f"{e.path}  ({e.why})" for e in items if not e.take and e.letter != "D"]
+    if gone or skipped:
+        text = f"Выгружено файлов: {n} — в {target}"
+        if gone:
+            text += f"\n\nУдалены на ветке (не выгружались, на сервере их убрать руками) — {len(gone)}:\n"
+            text += "\n".join(f"  {p}" for p in gone[:30]) + (f"\n  … и ещё {len(gone) - 30}" if len(gone) > 30 else "")
+        if skipped:
+            text += "\n\nПропущены:\n" + "\n".join(f"  {s}" for s in skipped[:30])
+        ctx.info(text)
 
 
 def _patch_roots(ctx, patch_dir):
@@ -544,6 +620,7 @@ _COMMANDS = [
     ("restore", "&Вернуть файлы…", cmd_restore),
     ("branch", "В&етка…", cmd_branch),
     ("log", "&Журнал", cmd_log),
+    ("export", "&Экспорт изменений веток…", cmd_export),
     ("pull", "&Получить (pull)", cmd_pull),
     ("push", "&Отправить (push)", cmd_push),
 ]

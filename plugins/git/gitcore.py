@@ -652,3 +652,206 @@ def apply_patch(root: str, patch: str, files):
     if res is None or res.returncode:
         return False, "git apply:\n\n" + err_text(res)
     return True, ""
+
+
+# ------------------------------------------------------------------ экспорт изменений веток
+# Файлы, которые на текущей ветке добавлены/изменены относительно другой ветки, — в папку,
+# со структурой каталогов. Список даёт сам git (diff --raw -z), содержимое — из коммита HEAD
+# (как его отдал бы checkout) или из рабочей копии.
+EXPORT_LETTERS = {"A": "новый", "M": "изменён", "T": "тип изменён", "R": "переименован", "C": "скопирован",
+                  "D": "удалён — не выгружается", "U": "конфликт — пропущен", "X": "непонятно — пропущен"}
+_GITLINK, _SYMLINK, _NOMODE = "160000", "120000", "000000"
+
+
+class ExportItem:
+    """Файл экспорта: путь на текущей ветке, буква git (A M T R C D U), режим (100644/100755/120000),
+    старый путь (у R/C), take — выгружается ли; why — почему нет."""
+    __slots__ = ("path", "letter", "mode", "old", "take", "why")
+
+    def __init__(self, path, letter, mode="100644", old=""):
+        self.path, self.letter, self.mode, self.old = path, letter, mode, old
+        self.take, self.why = True, ""
+        if letter == "D":
+            self.take, self.why = False, "удалён на ветке"
+        elif letter in ("U", "X"):
+            self.take, self.why = False, EXPORT_LETTERS[letter]
+        elif mode == _GITLINK:
+            self.take, self.why = False, "подмодуль — пропущен"
+
+    @property
+    def state(self) -> str:
+        if not self.take and self.letter not in ("D", "U", "X"):
+            return self.why
+        s = EXPORT_LETTERS.get(self.letter, self.letter)
+        return f"{s} (было: {self.old})" if self.old else s
+
+    def __repr__(self):
+        return f"ExportItem({self.letter} {self.path!r}, mode={self.mode}, take={self.take})"
+
+
+def parse_raw_diff(data: bytes) -> list:
+    """Pure: вывод `git diff --raw -z` -> [ExportItem]. Запись: «:mA mB shaA shaB X[score]», затем
+    путь (у R/C — старый и новый) отдельными NUL-записями: пробелы и переводы строк в именах не мешают."""
+    recs = decode(data).split("\0")
+    out, i = [], 0
+    while i < len(recs):
+        head = recs[i]
+        i += 1
+        if not head.startswith(":"):
+            continue
+        f = head[1:].split(" ")
+        if len(f) < 5 or i >= len(recs):
+            continue
+        dst_mode, letter = f[1], f[4][:1]
+        if letter in ("R", "C"):
+            if i + 1 >= len(recs):
+                break
+            old, path = recs[i], recs[i + 1]
+            i += 2
+        else:
+            old, path = "", recs[i]
+            i += 1
+        if letter == "D":
+            dst_mode = f[0]
+        out.append(ExportItem(path, letter, dst_mode if dst_mode != _NOMODE else "100644", old))
+    return out
+
+
+def branch_refs(root: str):
+    """Ветки для выбора «с чем сравнить»: (локальные, удалённые) — короткими именами."""
+    res = run_git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes")
+    if res is None or res.returncode:
+        raise ValueError(err_text(res))
+    local, remote = [], []
+    for ref in decode(res.stdout).split("\n"):
+        if ref.startswith("refs/heads/"):
+            local.append(ref[len("refs/heads/"):])
+        elif ref.startswith("refs/remotes/") and not ref.endswith("/HEAD"):
+            remote.append(ref[len("refs/remotes/"):])
+    return local, remote
+
+
+def default_base(names, current: str, last: str = "") -> str:
+    """С чем сравнивать по умолчанию: прошлый выбор, иначе main/master (локальные, потом origin/…)."""
+    pool = [n for n in names if n != current]
+    for cand in (last, "main", "master", "origin/main", "origin/master", "develop"):
+        if cand and cand in pool:
+            return cand
+    return pool[0] if pool else ""
+
+
+def export_plan(root: str, base: str, since_fork: bool = True, worktree: bool = False):
+    """Что выгрузить: -> (items, описание сравнения). Ошибки git — ValueError с его текстом.
+    since_fork — от точки ответвления (как base...HEAD): изменения, сделанные потом в base, не в счёт;
+    иначе — разница снимков base и HEAD. worktree — сравнивать с рабочей копией (незакоммиченное тоже)."""
+    if not base:
+        raise ValueError("Не выбрана ветка для сравнения")
+    res = run_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}")
+    if res is None or res.returncode:
+        raise ValueError(f"Нет такой ветки или коммита: {base}")
+    start = decode(res.stdout).strip()
+    if since_fork:
+        res = run_git(root, "merge-base", start, "HEAD")
+        if res is None or res.returncode:
+            raise ValueError(f"У текущей ветки и {base} нет общего предка — сравни снимки")
+        start = decode(res.stdout).strip()
+    args = ["diff", "--raw", "-z", "--no-abbrev", "--find-renames", "--no-ext-diff", "--no-textconv",
+            "--ignore-submodules=all", start]
+    if not worktree:
+        args.append("HEAD")
+    res = run_git(root, *args, timeout=WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        raise ValueError(err_text(res))
+    items = sorted(parse_raw_diff(res.stdout), key=lambda e: (not e.take, e.path.lower()))
+    what = f"{base}...HEAD (от точки ответвления)" if since_fork else f"{base}..HEAD (снимки)"
+    return items, what + (", рабочая копия" if worktree else "")
+
+
+def _dest(target: str, path: str) -> str:
+    """Куда положить path внутри target; путь, уходящий из target (.., абсолютный), — ValueError."""
+    parts = path.split("/")
+    if not path or path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"странный путь из git: {path!r}")
+    return os.path.join(target, *parts)
+
+
+def _inside(base: str, path: str) -> bool:
+    b, p = os.path.realpath(base), os.path.realpath(path)
+    return p == b or p.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def export_target_error(root: str, target: str) -> str:
+    """Почему в эту папку выгружать нельзя ('' — можно)."""
+    if not target:
+        return "Не указана папка"
+    if not os.path.isabs(target):
+        return "Папка — полным путём"
+    t = os.path.realpath(target)
+    if t == os.path.realpath(root):
+        return "Это сам репозиторий — файлы рабочей копии были бы перезаписаны"
+    if _inside(os.path.join(root, ".git"), t):
+        return "Внутрь .git выгружать нельзя"
+    if os.path.exists(t) and not os.path.isdir(t):
+        return "Это файл, а не папка"
+    return ""
+
+
+def export_existing(items, target: str) -> list:
+    """Что в папке уже есть (будет перезаписано)."""
+    out = []
+    for e in items:
+        if e.take:
+            d = _dest(target, e.path)
+            if os.path.lexists(d):
+                out.append(e.path)
+    return out
+
+
+def _blob(root: str, path: str, filters: bool) -> bytes:
+    args = ["cat-file", "--filters", f"HEAD:{path}"] if filters else ["cat-file", "blob", f"HEAD:{path}"]
+    res = run_git(root, *args, timeout=WRITE_TIMEOUT)
+    if res is None or res.returncode:
+        raise ValueError(f"{path}: {err_text(res)}")
+    return res.stdout
+
+
+def export_files(root: str, items, target: str, worktree: bool = False, progress=None) -> int:
+    """Выгрузить отмеченные (take) файлы в target со структурой каталогов. -> сколько выгружено.
+    Из коммита — содержимое как после checkout (фильтры/eol; фильтры из чужого .git/config — нет);
+    исполняемость — по режиму git; ссылки — ссылками. Через ссылки в target наружу не пишем."""
+    take = [e for e in items if e.take]
+    os.makedirs(target, exist_ok=True)
+    done = 0
+    for e in take:
+        if progress:
+            progress(e.path, done, len(take))
+        dest = _dest(target, e.path)
+        parent = os.path.dirname(dest)
+        os.makedirs(parent, exist_ok=True)
+        if not _inside(target, parent):
+            raise ValueError(f"{e.path}: папка в выгрузке — ссылка наружу, не пишу")
+        if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
+            os.unlink(dest)                                  # не пишем сквозь старую ссылку
+        elif os.path.isdir(dest):
+            raise ValueError(f"{e.path}: в папке выгрузки на этом месте — каталог")
+        src = os.path.join(root, *e.path.split("/"))
+        if worktree:
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dest)
+            elif os.path.isfile(src):
+                shutil.copyfile(src, dest)
+                shutil.copymode(src, dest)
+            else:
+                raise ValueError(f"{e.path}: нет в рабочей копии")
+        elif e.mode == _SYMLINK:
+            os.symlink(decode(_blob(root, e.path, False)), dest)
+        else:
+            with open(dest, "wb") as fh:
+                fh.write(_blob(root, e.path, True))
+            if e.mode == "100755":
+                m = os.stat(dest).st_mode
+                os.chmod(dest, m | ((m & 0o444) >> 2))
+        done += 1
+    if progress:
+        progress("", done, len(take))
+    return done
