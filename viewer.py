@@ -19,6 +19,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFon
 from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFileDialog, QInputDialog, QMainWindow,
                                QMessageBox, QPlainTextEdit, QStackedWidget, QTextBrowser, QTextEdit)
 
+import imageview
 import outline
 import syntax
 import theme
@@ -224,23 +225,10 @@ class ViewerWindow(QMainWindow):
     def __init__(self, path: str, parent=None, font=None, title=None, on_font_size=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.path = path
-        self.source = title or path               # что показываем: локальный путь или адрес на сервере
-        st = os.stat(path)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(0, "это не обычный файл")
-        self.f = open(path, "rb")
-        self.size = st.st_size
-        self.map = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ) if self.size else b""
-        sample = bytes(self.map[:65536])
-
-        self.encoding = guess_encoding(sample)
-        self.text_loaded_as = self.md_loaded_as = self.code_loaded_as = None
-        self.lexer = syntax.lexer_for(path, sample.decode(self.encoding, errors="replace"))
-        self.hl = None
-        self.code_note = ""
+        self.f = None
+        self.map = b""
+        sample = self._open_file(path, title)
         self.needle = ""
-        self.hex_pos = 0                          # откуда искать дальше в hex
 
         mono = QFont(font) if font else QFontDatabase.systemFont(QFontDatabase.FixedFont)
         self.on_font_size = on_font_size          # сообщить наружу новый размер — запомнить в настройках
@@ -262,12 +250,16 @@ class ViewerWindow(QMainWindow):
         for w in (self.text, self.md, self.code, self.hexv):
             make_white(w)
             w.viewport().installEventFilter(self)  # Ctrl+колесо — масштаб
+        self.image = imageview.ImageView()         # вид «4»: картинки (масштаб — свой, шрифт не трогает)
+        self.image.changed.connect(lambda: self._status())
+        self.image.navigate.connect(self.step_image)
         self._apply_size(mono.pointSize() if mono.pointSize() > 0 else DEFAULT_SIZE)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.text)
         self.stack.addWidget(self.md)
         self.stack.addWidget(self.code)
         self.stack.addWidget(self.hexv)
+        self.stack.addWidget(self.image)
         self.setCentralWidget(self.stack)
         # «Структура» справа: символы кода (плагины, API 7) или заголовки markdown (сами)
         self.outline = OutlineDock(self)
@@ -287,16 +279,76 @@ class ViewerWindow(QMainWindow):
 
         self._build_menu()
         self._place()
-        self.setWindowTitle(f"Просмотр — {title or path}")   # для файла с сервера — его адрес
+        self.set_mode(self._default_mode(sample))
+
+    # ---------- файл ----------
+    def _open_file(self, path, title=None):
+        """Открыть (или сменить — листание картинок) файл: mmap, кодировка, подсветка. -> первые 64 К."""
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(0, "это не обычный файл")
+        f = open(path, "rb")
+        old_f, old_map = self.f, self.map
+        self.path, self.f, self.size = path, f, st.st_size
+        self.source = title or path               # что показываем: локальный путь или адрес на сервере
+        self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if self.size else b""
+        if hasattr(self, "hexv"):
+            self.hexv.data, self.hexv.size = self.map, self.size
+            self.hexv.viewport().update()
+        if isinstance(old_map, mmap.mmap):
+            old_map.close()
+        if old_f is not None:
+            old_f.close()
+        sample = bytes(self.map[:65536])
+        self.encoding = guess_encoding(sample)
+        self.text_loaded_as = self.md_loaded_as = self.code_loaded_as = self.image_loaded = None
+        self.lexer = syntax.lexer_for(path, sample.decode(self.encoding, errors="replace"))
+        self.hl = None
+        self.code_note = ""
+        self.hex_pos = 0                          # откуда искать дальше в hex
+        self.is_image = imageview.is_image(self.source, sample) or imageview.is_image(path, sample)
+        if hasattr(self, "md"):
+            self.md.document().setBaseUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(path)) + "/"))
+        self.setWindowTitle(f"Просмотр — {self.source}")   # для файла с сервера — его адрес
+        return sample
+
+    def _default_mode(self, sample):
+        if self.is_image:
+            return "image"
         if looks_binary(sample):
-            mode = "hex"
-        elif os.path.splitext(path)[1].lower() in MD_EXT:
-            mode = "md"
-        elif self.lexer:
-            mode = "code"
-        else:
-            mode = "text"
-        self.set_mode(mode)
+            return "hex"
+        if os.path.splitext(self.path)[1].lower() in MD_EXT:
+            return "md"
+        return "code" if self.lexer else "text"
+
+    def step_image(self, delta):
+        """Следующая/предыдущая картинка в той же папке (N/P, Пробел/Backspace) — только на диске."""
+        if self.source != self.path:
+            self._status("листать можно картинки на диске (с сервера — только эту)")
+            return
+        folder = os.path.dirname(os.path.abspath(self.path))
+        try:
+            names = sorted((n for n in os.listdir(folder)
+                            if imageview.is_image(n) and os.path.isfile(os.path.join(folder, n))), key=str.lower)
+        except OSError:
+            return
+        cur = os.path.basename(self.path)
+        if cur not in names:
+            return
+        i = names.index(cur) + delta
+        if not 0 <= i < len(names):
+            self._status("это " + ("последняя" if delta > 0 else "первая") + " картинка в папке")
+            return
+        new = os.path.join(folder, names[i])
+        try:
+            sample = self._open_file(new)
+        except OSError as e:
+            self._status(f"{names[i]}: {e.strerror or e}")
+            return
+        mark = getattr(self.host, "viewer_moved", None)
+        if mark:
+            mark(new)                             # курсор в панели — на ту же картинку, как в TC
+        self.set_mode(self._default_mode(sample))
 
     def _place(self):
         """По центру экрана, где главное окно, 80% ширины и высоты."""
@@ -319,6 +371,9 @@ class ViewerWindow(QMainWindow):
         self.md.setFont(body)
 
     def zoom(self, delta):
+        if self.mode == "image":                  # у картинки свой масштаб (шрифт не трогаем)
+            self.image.zoom({0: 0, 1: 1.25, -1: 0.8}[delta])
+            return
         new = DEFAULT_SIZE if delta == 0 else self.font_size + delta
         if new != self.font_size:
             self._apply_size(new)
@@ -361,7 +416,9 @@ class ViewerWindow(QMainWindow):
         self.a_md = self._act(m, "Подсветка кода / Markdown", ["2"],
                               lambda: self.set_mode("code" if self.lexer else "md"), True)
         self.a_hex = self._act(m, "Hex", ["3"], lambda: self.set_mode("hex"), True)
-        for a in (self.a_text, self.a_md, self.a_hex):
+        self.a_img = self._act(m, "Картинка", ["4"], lambda: self.set_mode("image") if self.is_image else None,
+                               True)
+        for a in (self.a_text, self.a_md, self.a_hex, self.a_img):
             g.addAction(a)
         m.addSeparator()
         self.a_wrap = self._act(m, "Перенос строк", ["W"], self.toggle_wrap, True)
@@ -416,13 +473,29 @@ class ViewerWindow(QMainWindow):
             self._load_code()
             self.stack.setCurrentWidget(self.code)
             self.a_md.setChecked(True)
+        elif mode == "image":
+            if not self._load_image():
+                return self.set_mode("hex")
+            self.stack.setCurrentWidget(self.image)
+            self.a_img.setChecked(True)
         else:
             self.stack.setCurrentWidget(self.hexv)
             self.a_hex.setChecked(True)
+        self.a_img.setEnabled(self.is_image)
         self.a_pdf.setEnabled(mode == "md")
         self.stack.currentWidget().setFocus()
         self._status()
         self._outline_update()
+
+    def _load_image(self):
+        if self.image_loaded == self.path:
+            return True
+        if not self.image.load(self.path):
+            self.is_image = False
+            self.image_note = f"не картинка: {self.image.error}"
+            return False
+        self.image_loaded = self.path
+        return True
 
     def _load_text(self):
         if self.text_loaded_as == self.encoding:
@@ -644,7 +717,7 @@ class ViewerWindow(QMainWindow):
     def _outline_source(self):
         """Откуда брать структуру сейчас: 'doc' (заголовки в виде markdown), 'md' (заголовки по строкам),
         список функций плагинов или None."""
-        if self.mode == "hex":
+        if self.mode in ("hex", "image"):
             return None
         if self.mode == "md":
             return "doc"
@@ -760,9 +833,25 @@ class ViewerWindow(QMainWindow):
         self.code.setLineWrapMode(mode)
 
     def _status(self, extra=""):
+        if self.mode == "image":
+            iv = self.image
+            s = iv.image.size()
+            parts = [f"{s.width()}×{s.height()}", iv.fmt or "?", human(self.size),
+                     ("вписано " if iv.fit else "") + f"{iv.current_scale() * 100:.0f}%"]
+            if iv.movie is not None:
+                parts.append(f"анимация, кадров: {iv.movie.frameCount() or '?'}")
+            if iv.angle:
+                parts.append(f"поворот {iv.angle}°")
+            parts.append("N/P — соседние, F — вписать/100%, R/L — поворот, Ctrl+колесо — масштаб")
+            if extra:
+                parts.append(extra)
+            self.statusBar().showMessage("   |   ".join(parts))
+            return
         names = {"text": "текст (1)", "md": "markdown (2)", "hex": "hex (3)",
                  "code": f"подсветка: {self.lexer.name if self.lexer else ''} (2)"}
         parts = [f"{self.size:,} байт".replace(",", " "), self.encoding.upper(), names[self.mode]]
+        if getattr(self, "image_note", "") and self.mode == "hex":
+            parts.append(self.image_note)
         if self.mode == "code" and self.code_note:
             parts.append(self.code_note)
         if self.mode in ("text", "md", "code") and self.size > TEXT_LIMIT:
@@ -773,6 +862,9 @@ class ViewerWindow(QMainWindow):
 
     # ---------- поиск ----------
     def find(self):
+        if self.mode == "image":
+            self._status("в картинке искать нечего — текст (1) или hex (3)")
+            return
         s, ok = QInputDialog.getText(self, "Поиск", "Искать:", text=self.needle)
         if ok and s:
             self.needle = s
@@ -780,6 +872,8 @@ class ViewerWindow(QMainWindow):
             self.find_next(False, first=True)
 
     def find_next(self, backward, first=False):
+        if self.mode == "image":
+            return
         if not self.needle:
             self.find()
             return
@@ -818,6 +912,7 @@ class ViewerWindow(QMainWindow):
         return True
 
     def closeEvent(self, e):
+        self.image.clear()                   # остановить анимацию
         self._outline_poll.stop()
         self._outline_future = None
         self.hexv.data = b""                 # отцепить view до закрытия mmap
@@ -826,6 +921,14 @@ class ViewerWindow(QMainWindow):
             self.map.close()
         self.f.close()
         super().closeEvent(e)
+
+
+def human(n):
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024 or unit == "ГБ":
+            return f"{n} {unit}" if unit == "Б" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
 
 
 def _wrap_code(doc):

@@ -36,7 +36,7 @@ RESERVED_KEYS = {
 }
 # [API 6] keys of the viewer F3 — a viewer_command cannot take them
 VIEWER_KEYS = {
-    "Esc", "F10", "1", "2", "3", "W", "Ctrl+=", "Ctrl++", "Ctrl+-", "Ctrl+0", "Ctrl+1", "Ctrl+2", "Ctrl+3",
+    "Esc", "F10", "1", "2", "3", "4", "W", "Ctrl+=", "Ctrl++", "Ctrl+-", "Ctrl+0", "Ctrl+1", "Ctrl+2", "Ctrl+3",
     "Ctrl+4", "Ctrl+5", "F7", "Ctrl+F", "F3", "Shift+F3", "Ctrl+S", "F8",
 }
 # [API 7] kinds of symbols for viewer_outline (an unknown kind is shown as "other")

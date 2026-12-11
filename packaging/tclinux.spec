@@ -27,6 +27,9 @@ Suggests:       texlive-xetex
 Suggests:       weasyprint
 Suggests:       python3dist(markdown)
 Recommends:     glib2
+# картинки в F3: WebP, TIFF, TGA… и SVG (PNG, JPEG, GIF — Qt умеет сам)
+Recommends:     qt6-qtimageformats
+Recommends:     qt6-qtsvg
 # «Структура» в F3: точный разбор кода; нет — разбор по токенам Pygments (установку не блокирует)
 Recommends:     ctags
 

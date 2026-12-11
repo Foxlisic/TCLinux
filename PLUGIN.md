@@ -213,7 +213,7 @@ Adds an item to the **«Файл»** menu of the viewer (F3), after the program'
 `run(ctx: ViewerContext)` is called in the UI thread; slow work goes to `ctx.run_bg`.
 `suffixes` — show the item only for files with these suffixes (`[".md", ".markdown"]`), `None` — for
 every file. `key` — optional key inside the viewer; the viewer's own keys (`plugin_api.VIEWER_KEYS`:
-`Esc F10 1 2 3 W Ctrl+= Ctrl+- Ctrl+0 Ctrl+1…5 F7 Ctrl+F F3 Shift+F3 Ctrl+S F8`) are refused (the item
+`Esc F10 1 2 3 4 W Ctrl+= Ctrl+- Ctrl+0 Ctrl+1…5 F7 Ctrl+F F3 Shift+F3 Ctrl+S F8`) are refused (the item
 stays, without a key, and the plugin manager shows a warning).
 
 `ViewerContext` (`plugin_api.ViewerContext`):

@@ -1559,6 +1559,13 @@ class MainWindow(QMainWindow):
     def panel_font(self) -> QFont:
         return QFont(self.settings["panel_font"], self.settings["panel_font_size"])
 
+    def viewer_moved(self, path):
+        """F3 листает картинки (N/P) — курсор в панели идёт следом, как в TC."""
+        folder, name = posixpath.dirname(path), posixpath.basename(path)
+        for p in self.all_panels():
+            if p.fs is LOCAL and p.path == folder:
+                p.load(folder, select=name, keep_marks=True)
+
     def outline_providers(self, name):
         """Плагины структуры (API 7) для файла name — просмотрщик спросит их в фоне."""
         return self.plugins.outline_providers(name)
