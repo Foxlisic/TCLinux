@@ -117,6 +117,31 @@ try:
     db.close()
     drv.BUSY_TIMEOUT = drv_busy
 
+    # TEXT не в UTF-8 (cp1251/koi8-r/cp866 из старых программ): не ошибка запроса, а угаданный текст;
+    # правка строки находит её по исходным байтам и не перекодирует нетронутые поля
+    legacy = os.path.join(tmp, "legacy.db")
+    lc = sqlite3.connect(legacy)
+    lc.execute("CREATE TABLE m(id INTEGER PRIMARY KEY, s TEXT, n TEXT)")
+    phrase = "Получить список контроллеров для текущего маршрута"
+    for enc in ("cp1251", "koi8_r", "cp866"):
+        lc.execute("INSERT INTO m(s, n) VALUES (CAST(? AS TEXT), 'x')", (phrase.encode(enc),))
+    lc.execute("INSERT INTO m(s, n) VALUES ('Обычный UTF-8', 'x')")
+    lc.commit()
+    lc.close()
+    ldb = drv.open_database(legacy, True)
+    got = ldb.cursor().execute("SELECT id, s FROM m ORDER BY id").fetchall()
+    assert [r[1] for r in got[:3]] == [phrase] * 3 and [r[1].encoding for r in got[:3]] == ["cp1251", "koi8_r", "cp866"]
+    assert type(got[3][1]) is str and got[3][1] == "Обычный UTF-8"
+    sql, args = build_row_update("sqlite", '"m"', {}, ["id"], ["id", "s", "n"], got[0] + ("x",), {"n": "y"})
+    ldb.begin_write()
+    assert ldb.cursor().execute(sql, args).rowcount == 1     # WHERE "s" IS <те же байты>
+    ldb.commit()
+    assert ldb.cursor().execute("SELECT n FROM m WHERE id = 1").fetchone() == ("y",)
+    raw = sqlite3.connect(legacy).execute("SELECT s FROM m WHERE id = 1")
+    raw.connection.text_factory = bytes
+    assert raw.connection.execute("SELECT s FROM m WHERE id = 1").fetchone()[0] == phrase.encode("cp1251")
+    ldb.close()
+
     # без права записи / копия: mode=ro, begin_write отказывает
     ro = drv.open_database(db_path, False)
     try:

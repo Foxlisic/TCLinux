@@ -50,10 +50,55 @@ class NotWritable(Exception):
     pass
 
 
-def format_to_qmark(sql: str) -> str:
+# ---------- текст не в UTF-8 ----------
+# SQLite не проверяет кодировку: PHP/Delphi-программы нередко кладут в TEXT строки в cp1251 и т.п.
+# Модуль sqlite3 на таком падает всем запросом («Could not decode to UTF-8 column …»). Мы такие значения
+# декодируем по догадке и помечаем: LegacyText помнит исходные байты, и если значение уходит обратно
+# в запрос (WHERE при правке строки), в базу идут ровно они — CAST(? AS TEXT), а не перекодированный текст.
+LEGACY_ENCODINGS = ("cp1251", "koi8_r", "cp866")
+
+
+class LegacyText(str):
+    """Строка, прочитанная из TEXT не в UTF-8. raw — исходные байты, encoding — по какой кодировке показана."""
+    raw: bytes = b""
+    encoding: str = ""
+
+
+def _score(text: str) -> int:
+    """Насколько похоже на русский/обычный текст: строчные буквы — хорошо, мусор — плохо."""
+    sc = 0
+    for ch in text:
+        if "а" <= ch <= "я" or ch == "ё" or ("a" <= ch <= "z"):
+            sc += 2
+        elif ch.isalpha() or ch.isdigit() or ch in " .,:;!?-–—()\"'«»\n\t/":
+            sc += 1
+        else:
+            sc -= 3
+    return sc
+
+
+def decode_text(raw: bytes) -> str:
+    """text_factory для sqlite3: UTF-8, а если не он — лучшая из LEGACY_ENCODINGS (LegacyText)."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    best, best_sc = None, None
+    for enc in LEGACY_ENCODINGS:
+        t = raw.decode(enc, errors="replace")
+        sc = _score(t)
+        if best_sc is None or sc > best_sc:
+            best, best_sc = (t, enc), sc
+    out = LegacyText(best[0])
+    out.raw, out.encoding = raw, best[1]
+    return out
+
+
+def format_to_qmark(sql: str, args=None) -> str:
     """Плейсхолдеры программы (%s, paramstyle «format») -> «?» SQLite; «%%» -> «%».
-    Вне строк, имён в кавычках и комментариев — внутри них ничего не трогаем."""
-    out, i, n = [], 0, len(sql)
+    Вне строк, имён в кавычках и комментариев — внутри них ничего не трогаем.
+    Для значения LegacyText — «CAST(? AS TEXT)»: туда пойдут исходные байты (см. bind_args)."""
+    out, i, n, k = [], 0, len(sql), 0
     while i < n:
         c = sql[i]
         if c in "'\"`[":
@@ -79,7 +124,9 @@ def format_to_qmark(sql: str) -> str:
             out.append(sql[i:j])
             i = j
         elif sql.startswith("%s", i):
-            out.append("?")
+            legacy = args is not None and k < len(args) and isinstance(args[k], LegacyText)
+            out.append("CAST(? AS TEXT)" if legacy else "?")
+            k += 1
             i += 2
         elif sql.startswith("%%", i):
             out.append("%")
@@ -88,6 +135,11 @@ def format_to_qmark(sql: str) -> str:
             out.append(c)
             i += 1
     return "".join(out)
+
+
+def bind_args(args):
+    """LegacyText -> его исходные байты (в паре с CAST(? AS TEXT) это тот же TEXT, что в базе)."""
+    return tuple(a.raw if isinstance(a, LegacyText) else a for a in args)
 
 
 class Cursor:
@@ -100,7 +152,8 @@ class Cursor:
         if args is None:
             self._c.execute(sql)              # запрос пользователя: «%» в нём — просто символ
         else:
-            self._c.execute(format_to_qmark(sql), tuple(args))
+            args = tuple(args)
+            self._c.execute(format_to_qmark(sql, args), bind_args(args))
         return self
 
     @property
@@ -131,6 +184,7 @@ class Database:
         self._internal = False        # свои служебные команды (query_only, BEGIN/COMMIT)
         self._writing = False         # идёт разрешённая транзакция записи
         self.conn = self._connect()
+        self.conn.text_factory = decode_text      # TEXT не в UTF-8 — не ошибка всего запроса
         try:
             self.conn.set_authorizer(self._authorize)
             with self._own():
