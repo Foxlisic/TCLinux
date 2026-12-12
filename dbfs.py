@@ -329,6 +329,102 @@ class DbFS(FS):
         return done
 
 
+class FileDbFS(DbFS):
+    """[API 8] Файл базы (SQLite…) как панель базы: dbf:<адрес файла>#/main/<таблица>/<поле>.
+
+    Драйвер — от плагина (api.database), сеанс — dbdrv.FileSession. База в файле одна — «main»;
+    панель открывается сразу в ней, «..» оттуда — назад к файлу (как из корня архива).
+    copy_only — открыта временная копия (с сервера, из архива) или файл без прав на запись:
+    разрешить запись в таблицу нельзя."""
+    file_db = True
+    MAIN = "main"
+
+    def __init__(self, fmt, local, outer_fs, outer_path, writable):
+        from dbconf import DbConn
+        self.fmt, self.local_path = fmt, local
+        self.writable_file = bool(writable)
+        name = posixpath.basename(outer_path) or "db"
+        conf = DbConn(name=name, kind="sqlite", database=self.MAIN)
+        super().__init__(conf, self._open)
+        self.outer_fs, self.outer_path = outer_fs, outer_path
+        self.prefix = "dbf:" + outer_fs.uri(outer_path) + "#"
+        self.alias = name
+        self.title = fmt.title
+        self.home = "/" + self.MAIN
+        self.local_copy = None              # временная копия (с сервера / из архива) — удалить при закрытии
+        self.closed = False
+
+    @property
+    def copy_only(self):
+        return not self.writable_file
+
+    def _open(self, _key):
+        """opener DbFS: открыть сеанс заново (например, после ReadOnlyLost). Файл локальный — быстро."""
+        from dbdrv import FileSession
+        db = self.fmt.open(self.local_path, self.writable_file)
+        dialect = getattr(db, "dialect", "")
+        if dialect != self.conf.kind:
+            try:
+                db.close()
+            except Exception:
+                pass
+            raise ValueError(f"драйвер вернул диалект SQL «{dialect}», программа знает только «{self.conf.kind}»")
+        return FileSession(self.conf, db)
+
+    def attach(self, session):
+        """Сеанс, открытый заранее (в рабочем потоке при монтировании)."""
+        self.sessions[None] = session
+
+    def _key(self, db):
+        return None
+
+    def isdir(self, path):
+        p = _parts(path)
+        return len(p) <= 2 and (not p or p[0] == self.MAIN)
+
+    def lexists(self, path):
+        p = _parts(path)
+        return len(p) <= 3 and (not p or p[0] == self.MAIN)
+
+    def _list_dbs(self):
+        s = self.session()
+        info = s.call(lambda d: d.summary())
+        return [DbEntry(self.MAIN, "/" + self.MAIN, True, kind=str(info.get("encoding") or ""),
+                        rows=_int(info.get("tables")), size=_int(info.get("size")), comment=self.title)]
+
+    def _list_tables(self, db):
+        if db != self.MAIN:
+            raise FileNotFoundError(2, "в файле одна база — main", self.uri("/" + db))
+        s = self.session()
+        res = []
+        for t in s.call(lambda d: d.tables()):
+            name = str(t["name"])
+            if not name or "/" in name:            # имя со «/» не уложить в путь панели
+                continue
+            e = DbEntry(name, f"/{db}/{name}", True, kind=str(t.get("kind") or "table"),
+                        rows=_int(t.get("rows")), size=_int(t.get("size")), comment=str(t.get("comment") or ""),
+                        exact=bool(t.get("exact")), system=bool(t.get("system")))
+            e.writable = f"{db}.{name}" in self.writable
+            res.append(e)
+        return res
+
+    def describe(self, db, table):
+        if db != self.MAIN:
+            raise FileNotFoundError(2, "в файле одна база — main", self.uri("/" + db))
+        info = self.session().call(lambda d: d.describe(table))
+        info.setdefault("rows", None)
+        info.setdefault("size", None)
+        info.setdefault("ddl", None)
+        return info
+
+    def ref(self, db, table):
+        return table_ref(self.conf.kind, table)
+
+    def close(self):
+        super().close()
+        self.closed = True
+
+
 def csv_value(v):
     if v is None:
         return ""
@@ -377,6 +473,7 @@ def build_row_update(dialect, ref, types, pk, cols, row, changes):
         ov = row[cols.index(col)]
         if pg and (isinstance(ov, (dict, list)) or "json" in types.get(col, "")):
             continue                                  # json в PostgreSQL на равенство не сравнить
-        where.append(f"{q(col)} IS NOT DISTINCT FROM %s" if pg else f"{q(col)} <=> %s")
+        where.append(f"{q(col)} IS NOT DISTINCT FROM %s" if pg else
+                     f"{q(col)} IS %s" if dialect == "sqlite" else f"{q(col)} <=> %s")
         wargs.append(ov)
     return f"UPDATE {ref} SET {', '.join(sets)} WHERE {' AND '.join(where)}", tuple(args + wargs)

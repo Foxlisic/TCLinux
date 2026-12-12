@@ -1,0 +1,8 @@
+{
+  "id": "sqlite",
+  "name": "SQLite",
+  "version": "1.0.0",
+  "api": 8,
+  "description": "Enter по файлу SQLite (.sqlite, .sqlite3, .db…) — открыть как базу данных: таблицы, структура, данные и консоль SQL (F3), схема (F1), выгрузка в CSV (F5). Только чтение; запись — по Insert на таблице, как у MySQL/PostgreSQL",
+  "author": "TCLinux"
+}

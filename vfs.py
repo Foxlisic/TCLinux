@@ -196,11 +196,12 @@ class Registry:
             raise LocationError("пустой путь")
         if loc.startswith("file://"):
             return LOCAL, posixpath.normpath(loc[7:] or "/")
-        if loc.startswith("arc:"):                 # архив как каталог: arc:<адрес архива>#/<путь внутри>
-            best = max((p for p in self.mounts if p.startswith("arc:") and loc.startswith(p + "/")),
+        if loc.startswith(("arc:", "dbf:")):      # архив/файл базы: arc:<адрес архива>#/<путь внутри>
+            kind = loc[:4]
+            best = max((p for p in self.mounts if p.startswith(kind) and (loc.startswith(p + "/") or loc == p)),
                        key=len, default=None)
             if best is None:
-                raise LocationError(f"архив не открыт:\n{loc}")
+                raise LocationError(f"{'архив' if kind == 'arc:' else 'файл базы'} не открыт:\n{loc}")
             return self.mounts[best], posixpath.normpath(loc[len(best):] or "/")
         if "://" in loc:
             for prefix, fs in self.mounts.items():

@@ -15,7 +15,7 @@ import re
 
 READ_FIRST = {"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "TABLE", "VALUES"}
 WRITE_FIRST = {"INSERT", "UPDATE", "DELETE", "REPLACE"}
-IDENT = "\x00IDENT"         # токен «идентификатор в кавычках» (`x` в MySQL, "x" в PostgreSQL)
+IDENT = "\x00IDENT"         # токен «идентификатор в кавычках» (`x` в MySQL, "x" в PostgreSQL, [x] в SQLite)
 PAGEABLE = {"SELECT", "WITH"}
 SHOW_LIKE = {"SHOW", "DESCRIBE", "DESC"}       # к ним можно приписать LIMIT/OFFSET для подгрузки порциями
 
@@ -41,6 +41,11 @@ FORBIDDEN_FUNCS = {
     "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS", "LOAD_FILE", "SLEEP", "BENCHMARK",
     "SYS_EXEC", "SYS_EVAL",
 }
+# SQLite: подключить другой файл (ATTACH создаёт его, если нет), PRAGMA — настройки, в т.ч. query_only;
+# расширения — чужой код. Сверх того SQLite сам спрашивает разрешение у драйвера (authorizer).
+SQLITE_WORDS = {"ATTACH", "DETACH", "PRAGMA", "ANALYZE", "ABORT", "FAIL", "IGNORE"}
+SQLITE_FUNCS = {"LOAD_EXTENSION", "READFILE", "WRITEFILE", "EDIT", "FTS3_TOKENIZER"}
+SQLITE_CONFLICT = {"ROLLBACK", "ABORT", "REPLACE", "FAIL", "IGNORE"}   # INSERT OR … / UPDATE OR …
 
 
 class Verdict:
@@ -75,9 +80,19 @@ def _tokens(sql: str, dialect: str):
             if j < 0:
                 raise ValueError("незакрытый комментарий /* …")
             i = j + 2
+        elif c == "[" and dialect == "sqlite":          # [имя] — идентификатор в SQLite
+            j = sql.find("]", i + 1)
+            if j < 0:
+                raise ValueError("незакрытая скобка [")
+            k = j + 1
+            while k < n and sql[k].isspace():
+                k += 1
+            out.append((IDENT, depth, sql[k] if k < n else "", sql[i + 1:j]))
+            i = j + 1
         elif c in "'\"`":
-            ident = c == "`" or (c == '"' and dialect == "postgres")
-            esc = not ident and (dialect == "mysql" or (c == "'" and i > 0 and sql[i - 1] in "eE"))
+            ident = c == "`" or (c == '"' and dialect in ("postgres", "sqlite"))
+            esc = not ident and (dialect == "mysql" or (c == "'" and i > 0 and sql[i - 1] in "eE"
+                                                        and dialect == "postgres"))
             j = i + 1
             while True:
                 if j >= n:
@@ -123,7 +138,7 @@ def _tokens(sql: str, dialect: str):
 
 
 def check(sql: str, dialect: str, writable=None, db=None) -> Verdict:
-    """dialect: 'mysql' | 'postgres'. writable — множество «база.таблица», куда запись разрешена
+    """dialect: 'mysql' | 'postgres' | 'sqlite'. writable — множество «база.таблица», куда запись разрешена
     вручную; db — база, в которой открыта консоль (писать можно только в неё)."""
     text = sql.strip()
     try:
@@ -148,8 +163,12 @@ def check(sql: str, dialect: str, writable=None, db=None) -> Verdict:
                               "(SELECT, WITH, SHOW, DESCRIBE, EXPLAIN)")
     # SHOW / DESCRIBE ничего не умеют менять — «SHOW CREATE TABLE» безопасен, хоть в нём и есть CREATE.
     # EXPLAIN — проверяем строго: EXPLAIN ANALYZE запрос действительно выполняет.
+    if dialect == "sqlite" and first in SHOW_LIKE:
+        return Verdict(False, f"{first} — в SQLite такого нет; схема таблицы — F1")
     check_words = words if first not in SHOW_LIKE else []
     for w, _depth, nxt, _orig in check_words:
+        if dialect == "sqlite" and ((w in SQLITE_FUNCS and nxt == "(") or (w in SQLITE_WORDS and nxt != "(")):
+            return Verdict(False, f"{w} — в режиме «только чтение» не разрешено")
         if w in FORBIDDEN_FUNCS and nxt == "(":
             return Verdict(False, f"функция {w.lower()}() запрещена: у неё побочные эффекты")
         if w in FORBIDDEN_WORDS and nxt != "(":
@@ -184,6 +203,12 @@ def _name_at(toks, k, dialect):
 def _check_write(toks, words, first, text, dialect, writable, db):
     W = [t[0] for t in toks]
     k = 1
+    conflict = None
+    if dialect == "sqlite" and first in ("INSERT", "UPDATE") and k + 1 < len(toks) and W[k] == "OR":
+        if W[k + 1] not in SQLITE_CONFLICT:
+            return Verdict(False, f"{first} OR {W[k + 1]} — непонятно, что это")
+        conflict = W[k + 1]
+        k += 2
     while k < len(toks) and W[k] in _MODIFIERS:
         k += 1
     if first == "DELETE":
@@ -213,7 +238,13 @@ def _check_write(toks, words, first, text, dialect, writable, db):
     allowed = {first, "SET", "VALUES", "FROM", "IGNORE"}
     seen_dup = seen_conflict = False
     prev = first
-    for w, _d, nxt, _o in words[1:]:
+    for idx, (w, _d, nxt, _o) in enumerate(words[1:], 1):
+        if conflict and idx <= 2 and w in ("OR", conflict):
+            prev = w
+            continue                                # «INSERT OR REPLACE» — это часть самой команды
+        if dialect == "sqlite" and ((w in SQLITE_FUNCS and nxt == "(") or
+                                    (w in SQLITE_WORDS - {"IGNORE"} and nxt != "(")):
+            return Verdict(False, f"{w} внутри {first} не разрешено")
         if w in FORBIDDEN_FUNCS and nxt == "(":
             return Verdict(False, f"функция {w.lower()}() запрещена: у неё побочные эффекты")
         if w == "DUPLICATE":
@@ -221,7 +252,7 @@ def _check_write(toks, words, first, text, dialect, writable, db):
         if w == "CONFLICT":
             seen_conflict = True
         ok_here = (w in allowed
-                   or (w == "INTO" and first in ("INSERT", "REPLACE") and prev in {first} | _MODIFIERS)
+                   or (w == "INTO" and first in ("INSERT", "REPLACE") and prev in {first, conflict} | _MODIFIERS)
                    or (w == "UPDATE" and first in ("INSERT", "REPLACE") and (seen_dup and prev == "KEY" or prev == "DO"))
                    or (w == "DO" and first == "INSERT" and seen_conflict))
         if w in FORBIDDEN_WORDS and nxt != "(" and not ok_here:
@@ -233,6 +264,12 @@ def _check_write(toks, words, first, text, dialect, writable, db):
         if len(parts) == 2 and parts[0] != db:
             return Verdict(False, f"запись только в текущую базу «{db}», а не в «{parts[0]}»")
         name = parts[-1]
+    elif dialect == "sqlite":
+        if len(parts) == 2 and parts[0].lower() != "main":
+            return Verdict(False, f"запись только в базу main, а не в «{parts[0]}»")
+        # имена без кавычек в SQLite — без учёта регистра: «users» и «Users» — одна таблица
+        name = next((w.split(".", 1)[1] for w in writable
+                     if w.startswith(f"{db}.") and w.split(".", 1)[1].lower() == parts[-1].lower()), parts[-1])
     else:
         name = parts[-1] if len(parts) == 1 or parts[0] == "public" else f"{parts[0]}.{parts[1]}"
     target = f"{db}.{name}"
@@ -256,7 +293,8 @@ def quote_ident(dialect: str, name: str) -> str:
 
 
 def table_ref(dialect: str, name: str) -> str:
-    """Имя из панели -> безопасная ссылка на таблицу. В PostgreSQL «схема.таблица» (не public)."""
+    """Имя из панели -> безопасная ссылка на таблицу. В PostgreSQL «схема.таблица» (не public);
+    в MySQL и SQLite точка — часть имени."""
     if dialect == "postgres" and "." in name:
         schema, rel = name.split(".", 1)
         return f"{quote_ident(dialect, schema)}.{quote_ident(dialect, rel)}"
@@ -286,4 +324,6 @@ def single_table_select(sql: str, dialect: str, db: str | None = None):
         if len(parts) == 2 and parts[0] != db:
             return None
         return parts[-1]
+    if dialect == "sqlite":
+        return None if len(parts) == 2 and parts[0].lower() != "main" else parts[-1]
     return parts[-1] if len(parts) == 1 or parts[0] == "public" else f"{parts[0]}.{parts[1]}"

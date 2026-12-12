@@ -351,6 +351,11 @@ class DbTableWindow(QMainWindow):
         else:
             self.edit.setFocus()
 
+    def closeEvent(self, e):
+        super().closeEvent(e)
+        if getattr(self.fs, "file_db", False) and hasattr(self.main, "gc_archives"):
+            QTimer.singleShot(0, self.main.gc_archives)   # файл базы без вкладок — закрыть, когда окно ушло
+
     def _place(self):
         a = (self.parent().screen() if self.parent() else QGuiApplication.primaryScreen()).availableGeometry()
         w, h = int(a.width() * 0.8), int(a.height() * 0.8)

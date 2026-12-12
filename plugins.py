@@ -42,6 +42,7 @@ class Plugin:
         self.id = os.path.basename(folder)
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
         self.archives, self.open_hooks, self.status_providers = [], [], []
+        self.databases = []
         self.viewer_commands, self.settings_fn = [], None
         self.outlines = []
 
@@ -254,6 +255,7 @@ class PluginManager:
             p.commands = api.commands
             self._add_buttons(p, api.commands)
             p.archives, p.open_hooks = api.archives, api.open_hooks
+            p.databases = api.databases
             p.status_providers = api.status_providers
             p.viewer_commands, p.settings_fn = api.viewer_commands, api.settings_fn
             p.outlines = api.outlines
@@ -381,6 +383,25 @@ class PluginManager:
                 if suf and len(suf) > best_len:
                     best, best_len = f, len(suf)
         return best
+
+    def database_format(self, name: str, head: bytes | None = None):
+        """[API 8] Формат файла базы по имени (самый длинный суффикс) и, если у формата есть probe, —
+        по первым байтам head (None — байты не прочитаны: probe не спрашиваем)."""
+        cands = []
+        for p in self.plugins:
+            for f in p.databases:
+                suf = match_suffix(name, f.suffixes)
+                if suf:
+                    cands.append((len(suf), f))
+        for _n, f in sorted(cands, key=lambda x: -x[0]):
+            if f.probe is None or head is None:
+                return f
+            try:
+                if f.probe(head):
+                    return f
+            except Exception:                                   # noqa: BLE001 — код плагина
+                traceback.print_exc()
+        return None
 
     def try_open(self, panel, path: str) -> bool:
         """Хуки «открыть файл»: True — плагин забрал файл. Упал — ошибка в окно, файл не открываем."""
@@ -529,7 +550,8 @@ class PluginManager:
             text = f"{p.name} {ver} — {src}"
             if p.meta.get("description"):
                 text += f"\n    {p.meta['description']}"
-            fmts = [f.title for f in p.archives] + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks]
+            fmts = ([f.title for f in p.archives] + [f"база {f.title}: {' '.join(f.suffixes)}" for f in p.databases]
+                    + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks])
             if fmts:
                 text += "\n    " + "; ".join(fmts)
             if p.outlines:

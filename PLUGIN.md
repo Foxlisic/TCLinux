@@ -1,6 +1,6 @@
 # Writing TCLinux plugins
 
-This document is the complete contract for TCLinux plugins (API version **7**).
+This document is the complete contract for TCLinux plugins (API version **8**).
 It is written to be followed literally — by people and by code-generating models.
 If something is not described here, it is not part of the API: do not use it.
 
@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`8` for `database`, `7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -166,6 +166,47 @@ never returns more than `size` bytes, there is a limit of 200 000 items, nothing
 The status bar tells the user what was hidden.
 
 Reference: `plugins/archives/` (tar family, zip, single .gz/.bz2/.xz) — `readers.py` has no Qt.
+
+### `api.database(suffixes, open, title="", probe=None)` — **[API 8]** database files as a database panel
+
+Files with these suffixes open (Enter) as a **database panel** in a new tab next to the file panel —
+the same panel as a MySQL/PostgreSQL connection from Ctrl+B: the list of tables, the structure of a
+table, F3 — data and the SQL console, F1 — schema, F5 — tables to CSV, Insert on a table — allow
+writing into it for this session. `[..]` from the list of tables goes back to the file (cursor on it).
+Address: `dbf:<address of the file>#/main/<table>`. Checked **before** archives.
+
+| Argument | Meaning |
+|---|---|
+| `suffixes` | `[".sqlite", ".db"]` … case-insensitive; the longest match wins |
+| `open` | `open(path, writable) -> database`. `path` is **always a local file**: from SFTP or an archive the program downloads a temporary copy first and passes `writable=False`; also `False` when the user has no write permission on the file or its folder. Runs in a **worker thread** — no Qt, no dialogs. Raise `ValueError("…")` for a file you cannot open |
+| `title` | format name ("SQLite") |
+| `probe` | optional `probe(head: bytes) -> bool` — the first 512 bytes of the file; `False` = not this format, Enter then works as for any other file (`.db` is also `Thumbs.db`, Berkeley DB…). Pure and fast |
+
+The **database** object (one connection, used by one thread at a time — the program serializes calls;
+`interrupt()` comes from another thread):
+
+| Member | Meaning |
+|---|---|
+| `dialect` | SQL dialect for the console's checks — one of `plugin_api.DB_DIALECTS` (now only `"sqlite"`); anything else is refused |
+| `title` | `"SQLite 3.45.1"` — shown to the user |
+| `writable` | `bool` — what `open` got; `False` → the program never offers writing |
+| `cursor()` | DB-API 2.0 cursor: `execute(sql, args=None)`, `description`, `rowcount`, `fetchone/fetchmany/fetchall`, `close`. Placeholders are **`%s`** (paramstyle "format", `%%` — a literal `%`) **when `args` is given**; with `args=None` the SQL is the user's and goes as is |
+| `is_read_only() -> bool` | the connection is in read-only mode **now**. Must be `True` right after `open` (else the file is not opened) and is asked after every query of the user: `False` → the program closes the connection |
+| `begin_write()` | start ONE write transaction (only `INSERT/UPDATE/DELETE` — never DDL); `writable=False` → raise |
+| `commit()` / `rollback()` | finish it; afterwards the connection is read-only again, **even if commit fails** |
+| `interrupt()` | stop the running query (called from the UI thread on «Отмена») |
+| `summary() -> dict` | `{"encoding": "UTF-8", "tables": 12, "size": bytes}` — the `main` line |
+| `tables() -> list[dict]` | `{"name", "kind"` (`"table"`, `"view"`…), `"rows"` (int or `None`), `"exact"` (bool), `"size"` (bytes or `None`), `"comment"`, `"system"` (bool: hidden until Ctrl+H)`}`. Bound the time (counting rows of a huge table must not take minutes) |
+| `describe(table) -> dict` | `{"columns": [{name, type, null, default, key, extra, comment}], "indexes": [{name, columns, unique, primary, type}], "pk": [names], "ddl": str or None, "rows", "size"}`; unknown table → `ValueError` |
+| `close()` | release the file (roll back an unfinished transaction) |
+
+**The driver must enforce read-only itself** (the database's own mechanism, e.g. SQLite `PRAGMA
+query_only` + an authorizer), not rely on the program: the console's checks are only the first line.
+The program adds: SQL checks for the dialect, one statement at a time, writing only to tables the user
+allowed with Insert, a confirmation with the number of changed rows before `commit()`, `rollback()` on
+any error or «Отмена». Structure editing is not offered for database files.
+
+Reference: `plugins/sqlite/` — `driver.py` has no Qt (stdlib `sqlite3`).
 
 ### `api.panel_status(compute)` — **[API 3]** marks on items and a note in the header
 
@@ -461,6 +502,7 @@ run the command. Errors at load time are shown in the plugin manager next to the
 - [ ] Hotkey is not in the reserved list and is not `Alt+letter`
 - [ ] Works on an SFTP panel and inside an archive, or politely says it can't (`if ctx.kind != "local": ctx.status(...)`)
 - [ ] Archive readers: no Qt, fresh file handle in every `open()`, exact `size`, `yield None` during long work
+- [ ] Database drivers: no Qt, read-only enforced by the database itself and confirmed by `is_read_only()`, `%s` placeholders, `commit()`/`rollback()` always return to read-only
 - [ ] All shell commands are built with `shell_join` / `shlex.quote`
 - [ ] Destructive actions ask first; expected problems raise `PluginError`
 - [ ] User-visible texts are in Russian

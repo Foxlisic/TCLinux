@@ -27,7 +27,7 @@ from bookmarks_dialog import BookmarksDialog
 import dbconf
 import dbdrv
 import dataclasses
-from dbfs import DbFS
+from dbfs import DbFS, FileDbFS
 from db_viewer import DbTableWindow
 from db_schema import SchemaWindow
 import db_struct
@@ -351,7 +351,7 @@ class FilePanel(QFrame):
         if entries is None:
             return
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
-        left_archive = scheme(self.fs) in ("arc", "list") and fs is not self.fs
+        left_archive = (scheme(self.fs) in ("arc", "list") or getattr(self.fs, "file_db", False)) and fs is not self.fs
         self.fs, self.path = fs, path
         if left_archive:                          # ушли из архива — может, его пора закрыть
             w = self.window()
@@ -362,7 +362,7 @@ class FilePanel(QFrame):
         self.tree.clear()
         self.tree.setHeaderLabels(self._headers(path))
 
-        if path != "/" or scheme(fs) in ("arc", "list"):   # из корня архива/списка «..» — туда, где он лежит
+        if path != "/" or scheme(fs) in ("arc", "list") or getattr(fs, "file_db", False):   # из корня архива/списка/файла базы «..» — туда, где он лежит
             up = FileItem(["[..]", "", "<DIR>", "", ""])
             up.setIcon(COL_NAME, self.icon_up)
             up.setData(0, ROLE_PATH, posixpath.dirname(path))
@@ -515,6 +515,11 @@ class FilePanel(QFrame):
             self.window().open_file(self, p)     # плагины → список → архив как папка → приложение системы
 
     def go_up(self):
+        if getattr(self.fs, "file_db", False) and self.path in ("/", self.fs.home):
+            w = self.window()                     # файл базы (SQLite): из main — к файлу, курсор на нём
+            if hasattr(w, "leave_db_file"):
+                w.leave_db_file(self)
+            return
         if self.path == "/" and isinstance(self.fs, ArchiveFS):
             a = self.fs                           # из корня архива — в каталог, где он лежит, курсор на нём
             self.load(posixpath.dirname(a.outer_path), select=posixpath.basename(a.outer_path), fs=a.outer_fs)
@@ -907,6 +912,10 @@ class DbPanel(FilePanel):
         if it.data(COL_DATE, ROLE_SORT) == "view":
             main.statusBar().showMessage("Представления (view) только для чтения", 4000)
             return
+        if getattr(self.fs, "copy_only", False):
+            main.statusBar().showMessage("Это временная копия файла (с сервера или из архива) или нет прав на "
+                                         "запись — изменения сохранить некуда, только чтение", 7000)
+            return
         db, name = it.data(0, ROLE_PATH).strip("/").split("/", 1)
         key, uri = f"{db}.{name}", self.uri(it.data(0, ROLE_PATH))
         if key in self.fs.writable:
@@ -1179,7 +1188,7 @@ class PanelSide(QWidget):
         self.stack.removeWidget(p)
         p.deleteLater()
         self.bar.setVisible(self.bar.count() > 1)
-        if scheme(p.fs) in ("arc", "list"):
+        if scheme(p.fs) in ("arc", "list") or getattr(p.fs, "file_db", False):
             QTimer.singleShot(0, self.main.gc_archives)
 
     def close_others(self, i):
@@ -1210,13 +1219,22 @@ class PanelSide(QWidget):
             if isinstance(p.fs, ArchiveFS):       # внутрь архива при запуске не лезем — каталог, где он лежит
                 outer = p.fs.chain()[1]
                 return outer.outer_fs.uri(posixpath.dirname(outer.outer_path))
+            if getattr(p.fs, "file_db", False):   # и в файл базы — тоже: каталог файла (или архива с ним)
+                ofs, opath = p.fs.outer_fs, p.fs.outer_path
+                if isinstance(ofs, ArchiveFS):
+                    outer = ofs.chain()[1]
+                    ofs, opath = outer.outer_fs, outer.outer_path
+                return ofs.uri(posixpath.dirname(opath))
             return p.uri()
         return [{"path": where(p), "name": p.tab_name} for p in self.panels()], self.bar.currentIndex()
 
     # ---------- внутреннее ----------
     def _label(self, p):
         i = self.index_of(p)
-        self.bar.setTabText(i, (p.tab_name or posixpath.basename(p.path) or "/").replace("&", "&&"))
+        auto = posixpath.basename(p.path) or "/"
+        if getattr(p.fs, "file_db", False) and p.path in ("/", p.fs.home):
+            auto = p.fs.alias                     # «main» ничего не скажет — имя файла
+        self.bar.setTabText(i, (p.tab_name or auto).replace("&", "&&"))
         self.bar.setTabToolTip(i, p.uri())
         self.bar.setTabIcon(i, QIcon() if p.fs.local else
                             self.main.db_icons()["db"] if scheme(p.fs) == "db" else
@@ -1717,7 +1735,7 @@ class MainWindow(QMainWindow):
         for side, key in ((self.lside, "left"), (self.rside, "right")):
             self.settings["tabs"][key], self.settings["tabs"][f"{key}_current"] = side.state()
         self.save_settings()
-        for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, ArchiveFS)]:
+        for afs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, (ArchiveFS, FileDbFS))]:
             REGISTRY.remove(afs)
             afs.close()
         self.plugins.pool.shutdown(wait=False, cancel_futures=True)   # пометки плагинов больше не нужны
@@ -2088,6 +2106,8 @@ class MainWindow(QMainWindow):
         if listfs.is_list_file(posixpath.basename(path)):
             self.open_list(panel, path)
             return
+        if self.open_db_file(panel, path):
+            return
         fmt = self.plugins.archive_format(posixpath.basename(path))
         if fmt is not None:
             afs = self.mount_archive(panel.fs, path, fmt)
@@ -2124,6 +2144,123 @@ class MainWindow(QMainWindow):
         it = self.active.tree.currentItem()
         if it and not it.data(0, ROLE_ISDIR):
             self.open_external(self.active.fs, it.data(0, ROLE_PATH))
+
+    # ---------- файлы баз данных (SQLite…) — плагины api.database ----------
+    def db_file_format(self, fs, path):
+        """Формат базы для файла: по суффиксу, потом — по первым байтам (probe плагина). None — не база."""
+        name = posixpath.basename(path)
+        if self.plugins.database_format(name) is None:
+            return None
+        try:
+            with fs.open_read(path) as f:
+                head = f.read(512)
+        except OSError:
+            return None
+        return self.plugins.database_format(name, head)
+
+    def open_db_file(self, panel, path, fmt=None):
+        """Enter по файлу базы: открыть его панелью базы в новой вкладке рядом. False — это не база."""
+        fs = LOCAL if scheme(panel.fs) == "list" else panel.fs   # в списке — настоящие файлы на диске
+        fmt = fmt or self.db_file_format(fs, path)
+        if fmt is None:
+            return False
+        dfs = self.mount_db_file(fs, path, fmt)
+        if dfs is not None:
+            panel.load(dfs.home, fs=dfs)              # другая вкладка: панель файлов базу не показывает
+            mode = ("только чтение (копия — изменения сохранить некуда)" if dfs.copy_only else
+                    "только чтение; Insert на таблице — разрешить запись в неё")
+            self.statusBar().showMessage(f"{dfs.title}: {fs.uri(path)} — {mode}; F3 — данные и SQL, "
+                                         "F1 — схема, F5 — в CSV; «..» — назад к файлу", 10000)
+        return True
+
+    def mount_db_file(self, fs, path, fmt):
+        """Открыть файл базы fs:path драйвером fmt -> FileDbFS (уже открытый — тот же) или None."""
+        dfs = REGISTRY.find("dbf:" + fs.uri(path) + "#")
+        if isinstance(dfs, FileDbFS) and not dfs.closed:
+            return dfs
+        name = posixpath.basename(path)
+        local_copy = None
+        if fs.local:
+            local = path
+            # запись: нужен сам файл и каталог (там SQLite создаёт журнал транзакции)
+            writable = os.access(path, os.W_OK) and os.access(os.path.dirname(path) or "/", os.W_OK)
+        else:                                       # с сервера или из архива — временная копия, только чтение
+            local = local_copy = self.fetch_remote(fs, path, watch=False)
+            if not local:
+                return None
+            writable = False
+
+        def work(ui):
+            ui.begin(f"Открытие {name}", 0)
+            dfs = FileDbFS(fmt, local, fs, path, writable)
+            dfs.attach(dfs._open(None))
+            return dfs
+
+        try:
+            dfs = self.bg(f"Открытие {name}", work)
+        except fileops.Cancelled:
+            return None
+        except Exception as e:                   # noqa: BLE001 — драйвер базы — код плагина
+            traceback.print_exc()
+            QMessageBox.warning(self, "TCLinux", f"Не удалось открыть базу {fs.uri(path)}\n\n"
+                                f"{getattr(e, 'strerror', None) or plugin_api.format_error(e)}")
+            if local_copy:
+                try:
+                    os.unlink(local_copy)
+                except OSError:
+                    pass
+            return None
+        dfs.local_copy = local_copy
+        REGISTRY.add(dfs.prefix, dfs)
+        return dfs
+
+    def leave_db_file(self, panel):
+        """«..» из базы в файле: во вкладку с каталогом файла (курсор на нём), вкладку базы — закрыть."""
+        dfs, side = panel.fs, panel.side
+        ofs, opath = dfs.outer_fs, dfs.outer_path
+        folder, name = posixpath.dirname(opath), posixpath.basename(opath)
+        if getattr(ofs, "closed", False):         # архив, откуда открыли, уже закрыт — домой
+            ofs, folder, name = LOCAL, os.path.expanduser("~"), None
+        if side is None:
+            panel.load(folder, select=name, fs=ofs)
+            return
+        i = side.index_of(panel)
+        target = None
+        for j in (i - 1, i + 1):                  # вкладка, из которой открыли, обычно рядом
+            if 0 <= j < side.bar.count():
+                p = side.bar.tabData(j)
+                if p.fs is ofs and p.path == folder:
+                    target = p
+                    break
+        if target is None:
+            target = side.add_tab(folder, "", index=i, fs=ofs)
+        target.load(folder, select=name)
+        side.close_tab(side.index_of(panel))
+        side.bar.setCurrentIndex(side.index_of(target))
+        self.set_active(target)
+        target.tree.setFocus()
+
+    def resolve_db_file(self, location):
+        """dbf:<адрес файла>#/<путь> из закладки или Ctrl+L: открыть файл базы и вернуть (fs, путь)."""
+        outer_loc, sep, inner = location[4:].rpartition("#/")
+        if not sep:
+            outer_loc, inner = location[4:].rstrip("#"), ""
+        got = self.resolve(outer_loc)
+        if not got:
+            return None
+        ofs, opath = got
+        if scheme(ofs) == "list":
+            ofs = LOCAL
+        fmt = self.db_file_format(ofs, opath)
+        if fmt is None:
+            QMessageBox.warning(self, "TCLinux", f"Нет включённого плагина для баз такого типа "
+                                f"(или это не файл базы):\n{opath}")
+            return None
+        dfs = self.mount_db_file(ofs, opath, fmt)
+        if dfs is None:
+            return None
+        inner = posixpath.normpath("/" + inner)
+        return dfs, (dfs.home if inner == "/" else inner)
 
     def mount_archive(self, fs, path, fmt):
         """Открыть архив fs:path форматом fmt -> ArchiveFS (уже открытый — тот же объект) или None."""
@@ -2397,6 +2534,22 @@ class MainWindow(QMainWindow):
                     os.unlink(afs.local_copy)
                 except OSError:
                     pass
+        # файлы баз: нет ни вкладки, ни открытого окна данных (F3) — закрыть, отпустить файл
+        busy = {id(w.fs) for w in QApplication.topLevelWidgets()
+                if isinstance(w, DbTableWindow) and w.isVisible()}
+        for dfs in [f for f in list(REGISTRY.mounts.values()) if isinstance(f, FileDbFS)]:
+            if any(p.fs is dfs for p in self.all_panels()) or id(dfs) in busy:
+                continue
+            self.close_db_file(dfs)
+
+    def close_db_file(self, dfs):
+        REGISTRY.remove(dfs)
+        dfs.close()
+        if dfs.local_copy:
+            try:
+                os.unlink(dfs.local_copy)
+            except OSError:
+                pass
 
     def open_remote(self, fs, remote, editor: bool):
         """F4 (editor=True) или двойной клик: скачать, открыть, а сохранения — заливать обратно."""
@@ -2493,6 +2646,8 @@ class MainWindow(QMainWindow):
         except LocationError as e:
             if location.strip().startswith("arc:"):
                 return None if quiet_fail else self.resolve_archive(location.strip())
+            if location.strip().startswith("dbf:"):
+                return None if quiet_fail else self.resolve_db_file(location.strip())
             if location.startswith("db://"):
                 name = location[len("db://"):].split("/", 1)[0]
                 conf = next((c for c in self.db_conns if c.name == name), None)
@@ -2735,13 +2890,19 @@ class MainWindow(QMainWindow):
 
     def db_disconnect(self, fs):
         """Закрыть вкладки базы, её сеансы и забыть подключение до следующего Ctrl+B."""
-        home = os.path.expanduser("~")
+        home, home_fs = os.path.expanduser("~"), LOCAL
+        if getattr(fs, "file_db", False) and not getattr(fs.outer_fs, "closed", False):
+            home, home_fs = posixpath.dirname(fs.outer_path), fs.outer_fs   # файл базы — к его каталогу
         for side in (self.lside, self.rside):
             for p in list(side.panels()):
                 if p.fs is fs:
                     if side.bar.count() == 1:   # последняя вкладка стороны — сначала откроем домашний
-                        side.add_tab(home, "", fs=LOCAL)
+                        side.add_tab(home, "", fs=home_fs)
                     side.close_tab(side.index_of(p))
+        if getattr(fs, "file_db", False):
+            self.close_db_file(fs)
+            self.statusBar().showMessage(f"Закрыт файл базы: {fs.outer_fs.uri(fs.outer_path)}", 4000)
+            return
         REGISTRY.remove(fs)
         fs.close()
         self.statusBar().showMessage(f"Отключено: db://{fs.alias}", 4000)

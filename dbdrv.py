@@ -192,6 +192,80 @@ class Session:
             pass
 
 
+class FileSession(Session):
+    """[API 8] Сеанс к файлу базы через драйвер плагина (api.database). Режим «только чтение»
+    держит драйвер (у SQLite — query_only + authorizer); программа проверяет его так же, как у
+    серверов: при открытии (иначе — отказ) и после каждого запроса (иначе — сеанс закрыт).
+    Запись — только run_write: begin_write() … commit()/rollback() драйвера.
+    Изменения структуры нет: rw_connect не задан, run_ddl/with_rw отказывают."""
+
+    def __init__(self, conf: DbConn, db):
+        try:
+            ok = db.is_read_only()
+        except Exception as e:
+            ok = f"ошибка проверки: {e}"
+        if ok is not True:
+            try:
+                db.close()
+            except Exception:
+                pass
+            raise ReadOnlyNotConfirmed(f"драйвер не подтвердил режим «только чтение» (ответ: {ok!r}) — файл не открыт")
+        super().__init__(conf, db, str(getattr(db, "title", "") or conf.kind), None, canceller=db.interrupt)
+        self.writable_file = bool(getattr(db, "writable", True))
+
+    def run_write(self, sql: str, use_db: str | None, decide, args=None):
+        with self.lock:
+            if self.closed:
+                raise DbError("сеанс закрыт")
+            if not self.writable_file:
+                raise DbError("файл открыт только для чтения (копия с сервера или из архива, "
+                              "или нет прав на запись) — изменения сохранить некуда")
+            db, committed, affected = self.raw, False, -1
+            db.begin_write()
+            cur = None
+            try:
+                cur = db.cursor()
+                cur.execute(sql, args)
+                affected = cur.rowcount
+                if affected and affected > 0 and decide(affected):
+                    db.commit()
+                    committed = True
+                else:
+                    db.rollback()
+            except BaseException:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                if cur is not None:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+            self._verify_read_only()
+            return affected, committed
+
+    def _verify_read_only(self):
+        try:
+            ok = self.raw.is_read_only()
+        except Exception as e:
+            ok = f"ошибка проверки: {e}"
+        if ok is not True:
+            self.closed = True
+            self.close()
+            raise ReadOnlyLost(f"после запроса сеанс перестал быть «только чтение» (ответ: {ok!r}). "
+                               "Сеанс закрыт, переподключение — заново в режиме чтения.")
+
+    def call(self, fn):
+        """fn(драйвер) под замком сеанса — сведения для панели (таблицы, схема)."""
+        with self.lock:
+            if self.closed:
+                raise DbError("сеанс закрыт")
+            return fn(self.raw)
+
+
 def exec_ddl(cur, kind, statements):
     """Выполнить [(sql, в_транзакции)]. PostgreSQL: подряд идущие транзакционные — одной транзакцией
     (ошибка — откат всей группы); CREATE/DROP INDEX CONCURRENTLY — отдельно, вне транзакции.

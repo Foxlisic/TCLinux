@@ -7,7 +7,8 @@ A plugin is a folder with plugin.json and __init__.py that defines register(api:
 Commands get a Context: what is open in the active panel plus safe helpers (read files on local
 disk or SFTP, run a command in a terminal, ask the user, remember settings).
 
-Deliberately absent: writing to databases, passwords and secrets, direct access to the main window.
+Deliberately absent: writing to databases from commands (a database driver, API 8, writes only when the
+program asks it to), passwords and secrets, direct access to the main window.
 
 API history: 1 — commands, Context. 2 — archives as folders (api.archive), «open file» hooks
 (api.on_open), progress in run_bg, ctx.kind / ctx.readonly / color(). 3 — marks on panel items and
@@ -15,7 +16,8 @@ a note in the panel header (api.panel_status), ctx.view_text, ctx.reload(both=Tr
 in an own top-level menu (menu=), in the right-click menu (context=, visible=), status colors in
 ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=). 6 — items in the «Файл» menu of the
 viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (api.settings). 7 — the
-«Структура» panel of the viewer: symbols of a file (api.viewer_outline).
+«Структура» panel of the viewer: symbols of a file (api.viewer_outline). 8 — database files open as a
+database panel (api.database): the plugin is the driver, the program keeps read-only and the SQL checks.
 Plugins written for older versions still load.
 """
 import posixpath
@@ -24,7 +26,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 7
+API_VERSION = 8
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -94,6 +96,15 @@ class ArchiveFormat:
         self.plugin_id, self.suffixes, self.open, self.title = plugin_id, suffixes, open, title
 
 
+class DatabaseFormat:
+    def __init__(self, plugin_id, suffixes, open, title, probe=None):
+        self.plugin_id, self.suffixes, self.open, self.title, self.probe = plugin_id, suffixes, open, title, probe
+
+
+# [API 8] SQL dialects the program can check in the SQL console (DatabaseFormat.open(...).dialect)
+DB_DIALECTS = ("sqlite",)
+
+
 class OpenHook:
     def __init__(self, plugin_id, suffixes, fn):
         self.plugin_id, self.suffixes, self.fn = plugin_id, suffixes, fn
@@ -152,6 +163,7 @@ class PluginAPI:
         self.folder = folder                  # папка плагина: от неё считаются пути icon=
         self.commands: list[Command] = []
         self.archives: list[ArchiveFormat] = []
+        self.databases: list[DatabaseFormat] = []
         self.open_hooks: list[OpenHook] = []
         self.status_providers: list[StatusProvider] = []
         self.viewer_commands: list[ViewerCommand] = []
@@ -212,6 +224,32 @@ class PluginAPI:
             raise TypeError("open must be callable")
         self.archives.append(ArchiveFormat(self.plugin_id, _suffixes(suffixes, "archive"), open,
                                            title or self.plugin_id))
+
+    def database(self, suffixes, open, title: str = "", probe=None):
+        """[API 8] Files with these suffixes open as a DATABASE panel (Enter): tables, structure,
+        data and SQL console (F3), schema (F1), export to CSV (F5) — like a database from Ctrl+B.
+
+        suffixes — [".sqlite", ".db"] … (case-insensitive; checked before archives)
+        open     — function open(path: str, writable: bool) -> database. path is ALWAYS a local file
+                   (from SFTP / an archive the program downloads a temporary copy, then writable=False).
+                   Runs in a worker thread: no Qt. Raise ValueError("…") for a file you cannot open.
+                   writable=False — open so that writing is impossible (e.g. SQLite mode=ro).
+        title    — format name ("SQLite")
+        probe    — optional probe(head: bytes) -> bool: the first 512 bytes of the file; False —
+                   not this format (Enter then works as for any other file). Pure and fast.
+
+        The database object (see PLUGIN.md, «api.database») must be READ-ONLY when returned and
+        have: dialect ("sqlite" — one of DB_DIALECTS), title, cursor() (DB-API cursor, placeholders
+        %s), is_read_only(), begin_write() / commit() / rollback(), interrupt(), summary(), tables(),
+        describe(table), close(). The program never writes outside begin_write() … commit()/rollback()
+        and checks is_read_only() after every query of the user.
+        """
+        if not callable(open):
+            raise TypeError("open must be callable")
+        if probe is not None and not callable(probe):
+            raise TypeError("probe must be callable")
+        self.databases.append(DatabaseFormat(self.plugin_id, _suffixes(suffixes, "database"), open,
+                                             title or self.plugin_id, probe))
 
     def on_open(self, run, suffixes):
         """[API 2] Take over «open file» (Enter / double click) for these suffixes.

@@ -39,8 +39,19 @@ def table_ctx(panel):
     return panel.fs, parts[0], parts[1]
 
 
+def supported(main, fs):
+    """Изменение структуры есть только для MySQL/PostgreSQL (у файлов баз — SQLite — пока нет)."""
+    if fs.conf.kind in dbddl.TYPES:
+        return True
+    main.statusBar().showMessage(f"Изменение структуры для {getattr(fs, 'title', fs.conf.kind)} пока не "
+                                 "поддерживается — только данные (F3) и схема (F1)", 7000)
+    return False
+
+
 def allowed(main, panel):
     fs, db, table = table_ctx(panel)
+    if not supported(main, fs):
+        return False
     if f"{db}.{table}" in fs.writable:
         return True
     main.statusBar().showMessage(f"🔒 Изменение структуры {db}.{table} не разрешено — вернись в список таблиц "
@@ -441,6 +452,14 @@ def edit_field(main, panel):
         return
     c = next((x for x in info["columns"] if x["name"] == col), None)
     if not c:
+        return
+    if fs.conf.kind not in dbddl.TYPES:          # SQLite: показать поле — и всё
+        bits = [c["type"] or "без типа", "NULL" if c["null"] else "NOT NULL"]
+        if c["default"] is not None:
+            bits.append(f"по умолчанию {c['default']}")
+        bits += [x for x in (c["key"] and "первичный ключ", c["extra"]) if x]
+        main.statusBar().showMessage(f"{col}: {', '.join(bits)}. Изменение структуры для "
+                                     f"{getattr(fs, 'title', fs.conf.kind)} пока не поддерживается; F1 — схема", 10000)
         return
     writable = f"{db}.{table}" in fs.writable
     author = ensure_author(main) if writable else ""
