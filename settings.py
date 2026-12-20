@@ -18,7 +18,7 @@ def config_path() -> str:
 DEFAULTS = {
     "editor": "",                    # пусто — автоопределение
     "editor_terminal": False,        # для vim/nano/micro — запускать в терминале
-    "terminal": "",                  # Ctrl+C; пусто — автоопределение
+    "terminal": "",                  # F2; пусто — автоопределение
     "panel_font": "DejaVu Sans Mono",
     "panel_font_size": 10,
     "viewer_font": "",               # пусто — системный моноширинный

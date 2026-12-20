@@ -53,7 +53,7 @@ class SettingsDialog(QDialog):
         self.terminal = QLineEdit(settings.get("terminal", ""))
         t = find_terminal()
         self.terminal.setPlaceholderText(f"авто: {t[0]}" if t else "авто: не найден — впиши, например, konsole")
-        g0 = QGroupBox("Терминал (Ctrl+C в списке файлов)")
+        g0 = QGroupBox("Терминал (F2)")
         l0 = QVBoxLayout(g0)
         l0.addWidget(self.terminal)
 

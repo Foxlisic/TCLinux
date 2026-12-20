@@ -1422,7 +1422,7 @@ class MainWindow(QMainWindow):
         дальше стрелки/Enter/Esc или подчёркнутая буква — в любой раскладке (LayoutMnemonics).
         Клавиши у пунктов в основном подписи: сами F5, Ctrl+R… ловятся окном, а здесь контекст
         WidgetShortcut (срабатывает, лишь пока открыто само меню) — чтобы не было двойного срабатывания.
-        Ctrl+L/F/B, Ctrl+Shift+F есть только в меню — у них own=True."""
+        F2, Ctrl+L/F/B, Ctrl+Shift+F есть только в меню — у них own=True."""
         mb = self.menuBar()
 
         def add(menu, title, fn, key=None, own=False):
@@ -1460,7 +1460,7 @@ class MainWindow(QMainWindow):
         add(m, "Сн&ять всё\tCtrl+Num −", lambda: self.active.mark_all(False))
         add(m, "&Инвертировать (файлы)\tNum *", lambda: self.active.invert_marks())
         m = mb.addMenu("&Команды")
-        add(m, "&Терминал", self.op_terminal)
+        add(m, "&Терминал", self.op_terminal, "F2", own=True)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
         add(m, "&Поиск файлов…", self.op_search, "Ctrl+F7")
         add(m, "Размеры &всех папок", self.op_size_all, "Alt+Shift+Enter")
@@ -1504,7 +1504,7 @@ class MainWindow(QMainWindow):
             "Домашний каталог (` — клавиша слева от 1)")
         tb.addAction(st.standardIcon(QStyle.SP_DriveHDIcon), "Корень", lambda: self.active.load("/"))
         tb.addAction(_toolbar_icon("utilities-terminal", "terminal"), "Терминал", self.op_terminal).setToolTip(
-            "Терминал в каталоге активной панели (на SFTP — ssh туда же)")
+            "Терминал в каталоге активной панели (F2; на SFTP — ssh туда же)")
         tb.addSeparator()
         self.a_hidden = QAction(".H", self, checkable=True)
         self.a_hidden.setShortcut(QKeySequence("Ctrl+H"))
