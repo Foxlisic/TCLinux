@@ -69,6 +69,90 @@ try:
     n = RS.bar.count()
     click(RS, 1, Qt.MiddleButton)                # закрыли вкладку соседней стороны средней кнопкой
     assert RS.bar.count() == n - 1 and w.active is LS.current()
+
+    # ---------- Ctrl+W на единственной вкладке ----------
+    import zipfile
+    from PySide6.QtGui import QAction
+    from vfs import LOCAL, REGISTRY, LocalFS
+
+    class Remote(LocalFS):
+        local, scheme, alias, prefix = False, "sftp", "fake@host", "sftp://fake@host"
+        def uri(self, path):
+            return self.prefix + path
+        def close(self):
+            closed.append(self)
+    closed = []
+    rfs = Remote()
+    REGISTRY.add(rfs.prefix, rfs)
+    home = os.environ["HOME"]
+    for side in (LS, RS):
+        side.close_others(0)
+        REGISTRY.add(rfs.prefix, rfs)
+        closed.clear()
+        activate(side)
+        side.current().load(d, fs=rfs)
+        other = (RS if side is LS else LS).current()
+        was = other.fs, other.path
+        QTest.keyClick(side.current().tree, Qt.Key_W, Qt.ControlModifier)
+        app.processEvents()
+        assert side.bar.count() == 1 and side.current().fs is LOCAL and side.current().path == home
+        check(side, 0)                                         # активна и с фокусом, соседняя не тронута
+        assert (other.fs, other.path) == was 
+        assert closed == [rfs] and REGISTRY.find(rfs.prefix) is None      # сервер больше не нужен — отключились
+        w.op_close_tab()                                       # на диске — как раньше, ничего
+        assert side.bar.count() == 1 and side.current().path == home
+    # вкладок две — обычное закрытие, без выхода в ~
+    REGISTRY.add(rfs.prefix, rfs)
+    closed.clear()
+    LS.add_tab(d, fs=rfs); activate(LS)
+    LS.add_tab(d, fs=rfs)
+    w.op_close_tab()
+    app.processEvents()
+    assert LS.bar.count() == 2 and LS.current().fs is rfs and not closed  # есть ещё вкладка — не рвём
+    # сервер открыт и в соседней панели (в архиве на нём) — тоже
+    with zipfile.ZipFile(os.path.join(d, "r.zip"), "w") as z:
+        z.writestr("f", "1")
+    RS.current().load(d, fs=rfs, select="r.zip")
+    RS.current().enter()
+    assert tclinux.scheme(RS.current().fs) == "arc" and tclinux.server_of(RS.current().fs) is rfs
+    w.op_close_tab(); app.processEvents()
+    assert not closed and LS.bar.count() == 1
+    # файл с сервера на правке: «Нет» — остаёмся, «Да» — отключаемся; последняя правка успевает
+    from PySide6.QtWidgets import QMessageBox
+    asked, answer, opened = [], [QMessageBox.No], []
+    QMessageBox.question = staticmethod(lambda *a, **k: (asked.append(a[2]), answer[0])[1])
+    w.open_in_editor = lambda fs, p: opened.append(p)
+    open(os.path.join(d, "e.txt"), "w").write("1")
+    RS.current().load(d, fs=rfs)
+    w.open_remote(rfs, os.path.join(d, "e.txt"), editor=True)
+    open(opened[0], "w").write("правка")
+    os.utime(opened[0], (1, 1))
+    activate(RS)
+    w.op_close_tab(); app.processEvents()
+    assert len(asked) == 1 and "e.txt" in asked[0] and not closed and RS.current().path == home
+    assert open(os.path.join(d, "e.txt")).read() == "правка"
+    answer[0] = QMessageBox.Yes
+    RS.current().load(d, fs=rfs); activate(RS)
+    # в буфере файлы с сервера — держим соединение, пока не вставят
+    RS.current().load(d, fs=rfs, select="e.txt")
+    w.clip_put(RS.current(), cut=False)
+    w.op_close_tab(); app.processEvents()
+    assert not closed and "в буфере" in w.statusBar().currentMessage()
+    w.file_clip = None
+    RS.current().load(d, fs=rfs); activate(RS)
+    w.op_close_tab(); app.processEvents()
+    assert closed == [rfs] and not w.watches and len(asked) == 2
+    # из архива — в его папку, курсор на нём
+    arc = os.path.join(d, "a.zip")
+    with zipfile.ZipFile(arc, "w") as z:
+        z.writestr("x/y", "1")
+    activate(LS)
+    LS.current().load(d, fs=LOCAL, select="a.zip")
+    LS.current().enter()
+    LS.current().load("/x", fs=LS.current().fs)
+    w.op_close_tab()
+    assert LS.bar.count() == 1 and LS.current().path == d and LS.current().current_path() == arc
     print("tabs ok")
 finally:
+    app.clipboard().clear()                                  # иначе Qt удалит его после Python — падение на выходе
     shutil.rmtree(tmp, ignore_errors=True)

@@ -66,6 +66,13 @@ def scheme(fs):
     return getattr(fs, "scheme", "")
 
 
+def server_of(fs):
+    """SFTP-сервер, с которого открыта панель (в том числе через архив или файл базы), или None."""
+    while getattr(fs, "outer_fs", None) is not None:
+        fs = fs.outer_fs
+    return fs if scheme(fs) == "sftp" else None
+
+
 _DB_ICONS = {}
 
 
@@ -1192,6 +1199,9 @@ class PanelSide(QWidget):
         self.bar.setVisible(self.bar.count() > 1)
         if scheme(p.fs) in ("arc", "list") or getattr(p.fs, "file_db", False):
             QTimer.singleShot(0, self.main.gc_archives)
+        root = server_of(p.fs)
+        if root is not None:                            # последняя вкладка сервера — отключиться
+            QTimer.singleShot(0, lambda: self.main.release_server(root))
 
     def close_others(self, i):
         keep = self.bar.tabData(i)
@@ -1398,7 +1408,7 @@ class MainWindow(QMainWindow):
         self._shortcut("Shift+F6", self.op_rename)
         self._shortcut("Ctrl+M", self.op_multirename)
         self._shortcut("Shift+F8", lambda: self.op_delete(permanent=True))
-        self._shortcut("Ctrl+W", lambda: self.active.side.close_tab(self.active.side.bar.currentIndex()))
+        self._shortcut("Ctrl+W", self.op_close_tab)
         self._shortcut("Ctrl+U", self.op_swap)
         self._shortcut("F1", self.op_db_schema)
         # Ctrl+R — как в TC: перечитать активную панель (на сервере — в фоне, курсор и пометки сохраняются)
@@ -1490,7 +1500,7 @@ class MainWindow(QMainWindow):
         add(m, "&Скрытые .файлы", lambda: self.a_hidden.toggle(), "Ctrl+H")
         m.addSeparator()
         add(m, "&Новая вкладка", self.op_new_tab, "Ctrl+T")
-        add(m, "&Закрыть вкладку", lambda: self.active.side.close_tab(self.active.side.bar.currentIndex()), "Ctrl+W")
+        add(m, "&Закрыть вкладку", self.op_close_tab, "Ctrl+W")
         m = mb.addMenu("К&онфигурация")
         add(m, "&Настройки…", self.op_settings)
         mb.addMenu("&Запуск").setEnabled(False)
@@ -1902,6 +1912,22 @@ class MainWindow(QMainWindow):
         a, side = self.active, self.active.side
         fs, path = (a.fs, a.path) if a.fs.local else (LOCAL, os.path.expanduser("~"))
         side.add_tab(path, "", index=side.bar.currentIndex() + 1, fs=fs)
+
+    def op_close_tab(self):
+        """Ctrl+W. Последнюю вкладку стороны закрыть нельзя, но если она на сервере или в базе — выходим
+        в домашний каталог, из архива, списка или файла базы — туда, где он лежит. На диске — ничего."""
+        p, side = self.active, self.active.side
+        if side.bar.count() == 1:
+            if p.fs.local and scheme(p.fs) != "list":
+                return
+            fs, path, name = LOCAL, os.path.expanduser("~"), None
+            outer = getattr(p.fs, "outer_fs", None)
+            if outer is not None and not getattr(outer, "closed", False):
+                fs, path, name = outer, posixpath.dirname(p.fs.outer_path), posixpath.basename(p.fs.outer_path)
+            new = side.add_tab(path, "", fs=fs)
+            if name:
+                new.load(new.path, select=name)
+        side.close_tab(side.index_of(p))
 
     def remote_icon(self):
         if not hasattr(self, "_remote_icon"):
@@ -2888,6 +2914,30 @@ class MainWindow(QMainWindow):
             self.active.load(fs.home, fs=fs)
             self.active.tree.setFocus()
 
+    def release_server(self, fs):
+        """Закрыли вкладку сервера: если она была последней — отключиться, чтобы соединение не висело."""
+        if REGISTRY.find(fs.prefix) is not fs or any(server_of(p.fs) is fs for p in self.all_panels()):
+            return
+        why = ""
+        clip = getattr(self, "file_clip", None)
+        if clip and server_of(clip["fs"]) is fs:
+            why = "в буфере — файлы с него"
+        elif any(c.ssh == fs.alias and REGISTRY.find(f"db://{c.name}") is not None for c in self.db_conns):
+            why = "через него открыта база данных"
+        if why:
+            self.statusBar().showMessage(f"{fs.alias} остаётся подключённым: {why} (отключиться — "
+                                         "Ctrl+Shift+F на его панели)", 8000)
+            return
+        self.check_watches(force=True)                  # сохранённое — сначала на сервер
+        files = sorted(self.watch_uri(w) for w in self.watches.values() if w["fs"] is fs)
+        if files and QMessageBox.question(
+                self, "Отключение от сервера",
+                f"С {fs.alias} открыты на правку:\n" + "\n".join(files[:10]) +
+                "\n\nВсё сохранённое уже на сервере, но новые сохранения туда не попадут. Отключиться?"
+        ) != QMessageBox.Yes:
+            return
+        self.disconnect_server(fs)
+
     def op_disconnect(self):
         fs = self.active.fs
         if fs.local:
@@ -2895,6 +2945,9 @@ class MainWindow(QMainWindow):
         if scheme(fs) == "db":
             self.db_disconnect(fs)
             return
+        self.disconnect_server(fs)
+
+    def disconnect_server(self, fs):
         for c in self.db_conns:                # базы, открытые через этот сервер, без него не живут
             dbfs = REGISTRY.find(f"db://{c.name}")
             if dbfs is not None and c.ssh == fs.alias:
