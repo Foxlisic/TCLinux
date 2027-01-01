@@ -31,7 +31,7 @@ API_VERSION = 9
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
-    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "Alt+F5", "Ctrl+F5", "Alt+F7", "Ctrl+F7", "Shift+F4", "Shift+F6", "Ctrl+M", "Ctrl+O", "Shift+F8", "Alt+F4",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "Alt+F5", "Ctrl+F5", "Alt+F7", "Ctrl+F7", "Shift+F4", "Shift+F6", "Ctrl+M", "Ctrl+O", "Ctrl+Shift+O", "Ctrl+Shift+Left", "Ctrl+Shift+Right", "Shift+F8", "Alt+F4",
     "Ctrl+B", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+D", "Ctrl+F", "Ctrl+Shift+F", "Ctrl+H", "Ctrl+L", "Ctrl+R",
     "Ctrl+T", "Ctrl+U", "Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Up", "Ctrl+Shift+Up",
     "Ctrl+Return", "Ctrl+Enter", "Return", "Enter", "Shift+Return", "Shift+Enter", "Tab", "Backspace", "Insert", "Delete",
@@ -425,7 +425,8 @@ class Context:
 
     # ---------- running ----------
     def run_in_terminal(self, command: str, cwd: str | None = None, hold: bool = True):
-        """Run a shell command in a terminal window, in cwd (default — the panel's directory).
+        """Run a shell command in the program's console (or, if the user prefers, in a terminal
+        window — then hold matters), in cwd (default — the panel's directory).
         On an SFTP panel it runs on that server over ssh. hold=True keeps the window open
         until Enter, so the output can be read. Quote arguments with shlex.quote / shlex.join!
         Inside an archive there is nowhere to run — PluginError."""

@@ -76,3 +76,10 @@
 - `tclinux.py`: `toggle_console`, `show_console`, `hide_console`; `stack` вместо `split` в окне. `menukeys`: виджет с `raw_keys` получает Alt+буква сам.
 - Дальше: консоль в одной панели, ssh для панели на сервере, `F9` (Make) в консоли.
 - Тесты: `test_vt.py`, `test_console.py`.
+
+## 2027-01-01: консоль во вкладке, make в консоли (версия 1.30.0)
+- `tclinux.py`: `ConsolePanel(FilePanel)` — список пуст и спрятан, `tree.setFocusProxy(console)`, `load()` — это `cd`; `run_in_console()` выбирает консоль, `widen()` — сторона на всё окно. `settings`: вкладка с `"console": true`, `plugins_in_console`.
+- `console.py`: `run()` ждёт приглашения и каталога (не перешли — не запускаем), `_poll` -> `moved` / `started` / `done`; `F9`-`F12` в ожидании команды отдаются окну.
+- `plugins.Host.run_in_terminal` сначала пробует консоль; плагины не менялись.
+- Дальше: вкладка-консоль на сервере (ssh как оболочка: `cwd()` и `busy()` там не видны).
+- Тест: `tests/test_console_tab.py`.

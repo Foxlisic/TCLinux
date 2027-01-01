@@ -20,6 +20,7 @@ DEFAULTS = {
     "editor_terminal": False,        # для vim/nano/micro — запускать в терминале
     "terminal": "",                  # F2; пусто — автоопределение
     "console_lines": 10000,          # Ctrl+O: сколько строк вывода помнить
+    "plugins_in_console": True,      # make, git pull/push — в консоли, а не в отдельном терминале
     "console_font_size": 0,          # 0 — как в панелях
     "panel_font": "DejaVu Sans Mono",
     "panel_font_size": 10,
@@ -138,7 +139,14 @@ def _clean(items) -> list[dict]:
 
 
 def clean_tabs(items) -> list[dict]:
-    return _clean(items)
+    """Вкладки; console — вкладка-консоль в этом каталоге."""
+    res = _clean(items)
+    src = [it for it in items if isinstance(it, dict) and isinstance(it.get("path"), str) and it["path"]] \
+        if isinstance(items, list) else []
+    for t, it in zip(res, src):
+        if it.get("console") is True:
+            t["console"] = True
+    return res
 
 
 def clean_bookmarks(items) -> list[dict]:

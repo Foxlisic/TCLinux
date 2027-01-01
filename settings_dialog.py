@@ -68,6 +68,9 @@ class SettingsDialog(QDialog):
         crow.addWidget(self.lines)
         crow.addStretch(1)
         l0.addLayout(crow)
+        self.in_console = QCheckBox("Команды плагинов (make, git pull и push) — в консоли, а не в терминале")
+        self.in_console.setChecked(settings.get("plugins_in_console", True))
+        l0.addWidget(self.in_console)
 
         # --- шрифты ---
         prow, self.pfont, self.psize = font_row(settings["panel_font"], settings["panel_font_size"], False)
@@ -126,6 +129,7 @@ class SettingsDialog(QDialog):
             "editor_terminal": self.term.isChecked(),
             "terminal": self.terminal.text().strip(),
             "console_lines": self.lines.value(),
+            "plugins_in_console": self.in_console.isChecked(),
             "panel_font": self.pfont.currentFont().family(),
             "panel_font_size": self.psize.value(),
             "viewer_font": self.vfont.currentFont().family(),

@@ -126,7 +126,7 @@ try:
     until(idle, "после возврата")
     typ("sleep 1.2")
     until(lambda: c.shell.running() == "sleep", "sleep")
-    wait(600)                                                           # таймер успел заметить команду
+    wait(450)                                                           # опрос успел заметить команду
     L2 = w.active
     w.toggle_console()
     assert not w.console_shown()
@@ -209,7 +209,7 @@ try:
     QMessageBox.question = staticmethod(lambda *a, **k: (asked.append(a[2]), answers[0])[1])
     typ("sleep 100")
     until(lambda: c.shell.running() == "sleep", "sleep 100")
-    assert w.finish_console() is False and "sleep" in asked[-1]
+    assert w.finish_console() is False and "«sleep»" in asked[-1]
     pg = c.shell.group()
     c.stop()
     t = time.monotonic()
@@ -225,7 +225,6 @@ try:
     print("console ok")
 finally:
     if w is not None and w.console is not None:
-        w.console_timer.stop()
         w.console.stop()
     app.clipboard().clear()
     shutil.rmtree(tmp, ignore_errors=True)

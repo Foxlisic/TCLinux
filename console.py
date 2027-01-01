@@ -3,7 +3,8 @@
 Shell — запуск и обмен байтами, без знания о рисовании; Console — виджет: рисует, переводит клавиши и мышь
 в последовательности xterm, выделяет, прокручивает историю. Пока фокус здесь, клавиши идут программе в
 консоли, а не командам главного окна: себе оставляем только Ctrl+O, Ctrl+Shift+C/V, Shift+Insert,
-Shift+PgUp/PgDn/Home/End и Ctrl+колесо.
+Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+W,
+Ctrl+Shift+O, Ctrl+Shift+←/→. F9…F12 отдаём плагинам, пока оболочка ждёт команду.
 """
 import errno
 import fcntl
@@ -16,19 +17,18 @@ import subprocess
 import sys
 import termios
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSocketNotifier, Qt, QTimer, Signal
+from PySide6.QtCore import QDeadlineTimer, QElapsedTimer, QEvent, QObject, QPoint, QRect, QSocketNotifier, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter
 from PySide6.QtWidgets import QAbstractScrollArea, QMenu
 
 import vt
 from menukeys import _SWAP
-from theme import C
 
 READ = 32768                          # за раз: между порциями окно успевает жить даже при потоке вывода
-LIGHT16 = ("#000000 #B3261E #0B7A2A #8A6100 #1A4FB4 #8A2BA0 #00707F #6E6E6E "
-           "#555555 #D0342C #128A35 #A87400 #2B66D9 #A63CC0 #008A9C #9A9A9A").split()
-DARK16 = ("#2B2D31 #E06C60 #6CC070 #D8A657 #6CA0E8 #C586C0 #4FB9C4 #D0D0D0 "
+COLORS16 = ("#3A3D42 #E06C60 #6CC070 #D8A657 #6CA0E8 #C586C0 #4FB9C4 #D0D0D0 "
           "#7D8085 #FF8A80 #8FE388 #FFD479 #8FBCFF #E3A3E8 #7FE0EA #FFFFFF").split()
+FG, BG = QColor("#FFFFFF"), QColor("#000000")          # в любой теме: чёрное — значит, консоль
+SELECT = QColor(70, 120, 200, 130)
 # управляющим терминалом псевдотерминал должен сделать сам потомок. Отдельный крошечный Python вместо
 # preexec_fn: код между fork и exec в программе с потоками может зависнуть
 CHILD = ("import fcntl,os,sys,termios;fcntl.ioctl(0,termios.TIOCSCTTY,0);"
@@ -211,6 +211,11 @@ class Console(QAbstractScrollArea):
     leave = Signal()                                   # Ctrl+O
     closed = Signal()                                  # оболочка завершилась
     zoomed = Signal(int)                               # новый размер шрифта
+    command = Signal(str)                              # клавиша для программы: "next", "prev", "close", "new", "left", "right"
+    started = Signal()                                 # что-то выполняется (заметили опросом)
+    done = Signal(str)                                 # команда закончилась; имя — если заметили, какая
+    moved = Signal(str)                                # оболочка перешла в каталог
+    refused = Signal(str)                              # run() не смог запустить — почему
     raw_keys = True                                    # menukeys: Alt+буква — программе, а не в меню
 
     def __init__(self, font, lines=10_000, parent=None):
@@ -222,6 +227,16 @@ class Console(QAbstractScrollArea):
         self.follow, self._top = True, 0               # держимся низа; иначе — номер верхней строки (сквозной)
         self.sel = None                                # ((строка, столбец), (…)) — сквозные номера
         self._drag = self._unit = None
+        self.tabbed = False
+        self._entered = self._was_busy = False         # нажали Enter; была занята при прошлом опросе
+        self._name = self._dir = ""
+        self._todo = None                              # (команда, каталог, крайний срок) — ждёт приглашения
+        self._quiet = QElapsedTimer()
+        self._fed = False
+        self._watch = QTimer(self, interval=300)
+        self._watch.timeout.connect(self._poll)
+        self._try = QTimer(self, interval=30)
+        self._try.timeout.connect(self._run_when_ready)
         self._pressed = Qt.NoButton
         self._preedit = ""
         self._wheel = 0
@@ -236,7 +251,7 @@ class Console(QAbstractScrollArea):
         self._paint_later = QTimer(self, singleShot=True, interval=16)
         self._paint_later.timeout.connect(self._refresh)
         self.set_font(font)
-        self.retheme()
+        self._make_palette()
 
     # ---------- оболочка ----------
     def start(self, cwd, cmd=None):
@@ -250,19 +265,88 @@ class Console(QAbstractScrollArea):
         self.shell = Shell(cwd, cols, rows, cmd, self)
         self.shell.output.connect(self._output)
         self.shell.finished.connect(self._finished)
+        self._entered = self._was_busy = self._fed = False
+        self._name, self._dir = "", cwd
+        self._quiet.start()
+        self._watch.start()
         self._refresh()
 
     def _output(self, data):
         self.screen.feed(data)
+        self._fed = True
+        self._quiet.restart()
         if not self._paint_later.isActive():
             self._paint_later.start()
 
+    # ---------- что делает оболочка ----------
+    def _poll(self):
+        sh = self.shell
+        if sh is None:
+            return
+        if sh.busy():
+            self._name = sh.running() or self._name
+            if not self._was_busy:
+                self._was_busy = True
+                self.started.emit()
+            return
+        cwd = sh.cwd()
+        if cwd and cwd != self._dir:
+            self._dir = cwd
+            self.moved.emit(cwd)
+        if self._was_busy or self._entered and self._quiet.elapsed() > 100:
+            if self._was_busy:
+                self.dirty = False
+            name = self._name if self._was_busy else ""
+            self._was_busy = self._entered = False
+            self._name = ""
+            self.done.emit(name)
+
+    def available(self):
+        """Можно дать команду: оболочка ждёт и в строке пусто (или ещё не запущена)."""
+        return self._todo is None and (self.shell is None or not self.dirty and not self.shell.busy())
+
+    def run(self, line, cwd=None):
+        """Выполнить команду в каталоге cwd, как если бы её набрали. Сначала cd, потом дождаться приглашения:
+        набранное заранее оболочка показала бы дважды. Не перешли в каталог — не запускаем."""
+        if self.shell is None:
+            self.start(cwd or os.path.expanduser("~"))
+        elif cwd and os.path.realpath(self.shell.cwd() or "/") != os.path.realpath(cwd):
+            self.change_dir(cwd)
+        self._todo = (line, cwd, QDeadlineTimer(5000))
+        self._quiet.restart()
+        self._try.start()
+
+    def _run_when_ready(self):
+        line, cwd, limit = self._todo
+        sh = self.shell
+        late = limit.hasExpired()
+        if sh is None:
+            self._try.stop()
+            self._todo = None
+            return
+        there = not cwd or os.path.realpath(sh.cwd() or "/") == os.path.realpath(cwd)
+        ready = there and not sh.busy() and self._fed and self._quiet.elapsed() > 80
+        if not ready and not late:
+            return
+        self._try.stop()
+        self._todo = None
+        if not there or sh.busy():
+            self.refused.emit(f"Не запущено: «{line}» — консоль не перешла в {cwd}" if not there else
+                              f"Не запущено: «{line}» — консоль занята")
+            return
+        self.dirty, self._entered = False, True
+        self.send(line.encode("utf-8", "surrogateescape") + b"\r")
+
     def _finished(self):
+        self._watch.stop()
         self.shell.deleteLater()
         self.shell = None
         self.closed.emit()
 
     def stop(self):
+        self._watch.stop()
+        self._try.stop()
+        self._todo = None
         if self.shell is not None:
             self.shell.close()
             self.shell.deleteLater()
@@ -369,11 +453,10 @@ class Console(QAbstractScrollArea):
         return len(s.history) if s.alt else self.verticalScrollBar().value()
 
     # ---------- цвета и рисование ----------
-    def retheme(self):
-        self._base = (C.TEXT.name(), C.BG.name())
+    def _make_palette(self):
+        self._base = (FG.name(), BG.name())
         self.screen.colors = self._base
-        dark = C.BG.lightness() < 128
-        pal = [QColor(x) for x in (DARK16 if dark else LIGHT16)]
+        pal = [QColor(x) for x in COLORS16]
         step = (0, 95, 135, 175, 215, 255)
         pal += [QColor(step[r], step[g], step[b]) for r in range(6) for g in range(6) for b in range(6)]
         pal += [QColor(8 + i * 10, 8 + i * 10, 8 + i * 10) for i in range(24)]
@@ -391,22 +474,22 @@ class Console(QAbstractScrollArea):
         look = self._brushes.get((id(self.screen), attr))
         if look is None:
             fg, bg, fl = self.screen.styles[attr]
-            text = self._color(fg, C.TEXT)
-            back = None if bg is None else self._color(bg, C.BG)
+            text = self._color(fg, FG)
+            back = None if bg is None else self._color(bg, BG)
             if fl & vt.REVERSE:
-                text, back = back or C.BG, text
+                text, back = back or BG, text
             if fl & vt.DIM:
-                b = back or C.BG
+                b = back or BG
                 text = QColor(*((a + 2 * c) // 3 for a, c in zip(b.getRgb()[:3], text.getRgb()[:3])))
             if fl & vt.HIDDEN:
-                text = back or C.BG
+                text = back or BG
             look = (text, back, self._fonts[bool(fl & vt.BOLD), bool(fl & vt.ITALIC)], fl & vt.UNDER, fl & vt.STRIKE)
             self._brushes[id(self.screen), attr] = look
         return look
 
     def paintEvent(self, e):
         p = QPainter(self.viewport())
-        p.fillRect(e.rect(), C.BG)
+        p.fillRect(e.rect(), BG)
         s, top = self.screen, self._view_top()
         base = self._first()
         y1, y2 = e.rect().top() // self.chh, min(s.rows, e.rect().bottom() // self.chh + 1)
@@ -419,9 +502,7 @@ class Console(QAbstractScrollArea):
             if sel and sel[0][0] <= base + n <= sel[1][0]:
                 a = sel[0][1] if base + n == sel[0][0] else 0
                 b = sel[1][1] if base + n == sel[1][0] else s.cols
-                c = QColor(C.CURSOR_ACTIVE)
-                c.setAlpha(90)
-                p.fillRect(2 + a * self.cw, 1 + row * self.chh, (b - a) * self.cw, self.chh, c)
+                p.fillRect(2 + a * self.cw, 1 + row * self.chh, (b - a) * self.cw, self.chh, SELECT)
         self._paint_cursor(p, top)
         p.end()
 
@@ -502,8 +583,8 @@ class Console(QAbstractScrollArea):
             return
         x, y = 2 + s.x * self.cw, 1 + row * self.chh
         if self._preedit:
-            p.fillRect(x, y, self.cw * len(self._preedit), self.chh, C.BG)
-            p.setPen(C.TEXT)
+            p.fillRect(x, y, self.cw * len(self._preedit), self.chh, BG)
+            p.setPen(FG)
             p.setFont(self._fonts[False, False])
             p.drawText(x, y + self.asc, self._preedit)
             p.drawLine(x, y + self.asc + 2, x + self.cw * len(self._preedit), y + self.asc + 2)
@@ -512,21 +593,25 @@ class Console(QAbstractScrollArea):
         wide = s.x + 1 < s.cols and ln.ch[s.x + 1] == ""
         w = self.cw * (2 if wide else 1)
         if not self.hasFocus():
-            p.setPen(C.TEXT)
+            p.setPen(FG)
             p.drawRect(x, y, w - 1, self.chh - 1)
         elif s.cursor_shape in (3, 4):
-            p.fillRect(x, y + self.chh - 2, w, 2, C.TEXT)
+            p.fillRect(x, y + self.chh - 2, w, 2, FG)
         elif s.cursor_shape in (5, 6):
-            p.fillRect(x, y, 2, self.chh, C.TEXT)
+            p.fillRect(x, y, 2, self.chh, FG)
         else:
-            p.fillRect(x, y, w, self.chh, C.TEXT)
-            p.setPen(C.BG)
+            p.fillRect(x, y, w, self.chh, FG)
+            p.setPen(BG)
             p.setFont(self._look(ln.at[s.x])[2])
             p.drawText(x, y + self.asc, ln.ch[s.x])
 
     # ---------- клавиатура ----------
     def event(self, e):
         if e.type() == QEvent.ShortcutOverride:
+            if e.key() in (Qt.Key_F9, Qt.Key_F10, Qt.Key_F11, Qt.Key_F12) and not e.modifiers() \
+                    and not self.screen.alt and self.available():
+                self.command.emit("plugin")            # каталог панели — как в консоли; затем клавишу ловит окно
+                return False                           # F9 — Make; самой оболочке эти клавиши не нужны
             e.accept()                                 # F5, Ctrl+W… — программе в консоли, а не окну
             return True
         if e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Tab, Qt.Key_Backtab):
@@ -541,6 +626,13 @@ class Console(QAbstractScrollArea):
         if mods == ctrl and latin(k) == "o":
             self.leave.emit()
             return
+        if self.tabbed and mods & ctrl:
+            name = {(Qt.Key_Tab, False): "next", (Qt.Key_Backtab, True): "prev", (Qt.Key_Tab, True): "prev",
+                    (Qt.Key_Left, True): "left", (Qt.Key_Right, True): "right"}.get((k, bool(mods & shift))) \
+                or (mods == ctrl | shift and {"w": "close", "o": "new"}.get(latin(k)))
+            if name:
+                self.command.emit(name)
+                return
         if mods == ctrl | shift and latin(k) in ("c", "v"):
             self.copy() if latin(k) == "c" else self.paste()
             return
@@ -556,6 +648,7 @@ class Console(QAbstractScrollArea):
             return
         if data in (b"\r", b"\x03", b"\x04", b"\x15"):  # Enter, Ctrl+C, Ctrl+D, Ctrl+U — строка снова пустая
             self.dirty = False
+            self._entered = self._entered or data == b"\r"
         else:
             self.dirty = True
         self.send(data)
@@ -736,7 +829,9 @@ class Console(QAbstractScrollArea):
         m.addSeparator()
         m.addAction("&Очистить историю", self.clear_history)
         m.addSeparator()
-        m.addAction("К &панелям\tCtrl+O", self.leave.emit)
+        m.addAction("На всё &окно / обратно\tCtrl+O" if self.tabbed else "К &панелям\tCtrl+O", self.leave.emit)
+        if self.tabbed:
+            m.addAction("&Закрыть\tCtrl+Shift+W", lambda: self.command.emit("close"))
         m.exec(e.globalPos() if isinstance(e.globalPos(), QPoint) else e.globalPos().toPoint())
         m.deleteLater()
 

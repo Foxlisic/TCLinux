@@ -101,7 +101,7 @@ The right-click menu puts the cursor on the clicked item first (marks are kept),
 
 Hotkeys:
 - Keys used by the program are **refused** (the command stays in the menu without a key, the
-  plugin manager shows a warning): `F1 F2 F3 F4 F5 F6 F7 F8`, `Alt+F5`, `Ctrl+F5`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Ctrl+M`, `Ctrl+O`, `Alt+F4`,
+  plugin manager shows a warning): `F1 F2 F3 F4 F5 F6 F7 F8`, `Alt+F5`, `Ctrl+F5`, `Alt+F7`, `Ctrl+F7`, `Shift+F4/F6/F8`, `Ctrl+M`, `Ctrl+O`, `Ctrl+Shift+O`, `Ctrl+Shift+Left/Right`, `Alt+F4`,
   `Ctrl+B C D F H L R T U V W X`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
@@ -376,7 +376,7 @@ use normal Python (`if ctx.is_local: …`), then call `ctx.reload()`.
 
 | Call | Meaning |
 |---|---|
-| `ctx.run_in_terminal(command, cwd=None, hold=True)` | open a terminal window and run the **shell** command in `cwd` (default `ctx.path`). On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the window open until Enter and shows the exit code. Inside an archive → `PluginError` (check `ctx.kind` first) |
+| `ctx.run_in_terminal(command, cwd=None, hold=True)` | run the **shell** command in `cwd` (default `ctx.path`) in the program's console — or in a terminal window, if the user chose so in the settings. On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the terminal window open until Enter and shows the exit code (the console stays anyway). Inside an archive → `PluginError` (check `ctx.kind` first) |
 | `ctx.run_bg(title, fn, progress=False)` | run `fn()` in a background thread with a progress window; returns its result or raises its exception. **[API 2]** `progress=True`: `fn(p)` gets a `Progress`: `p.begin(title, total)`, `p.progress(label, done, total)` (raises `Cancelled` after «Отмена»), `p.cancelled` (bool). Catch `plugin_api.Cancelled` around `run_bg` to treat «Отмена» calmly |
 | `ctx.reload(both=False)` | re-read the active panel; **[API 3]** `both=True` — both panels (after a command that changes files the other panel may show) |
 | `ctx.view_text(title, text, lang="")` | **[API 3]** show text in the program's viewer window (F3): command output, a diff, a log. `lang` — extension for highlighting: `"diff"`, `"json"`, `"py"`… Called from your own modal dialog (`dlg.exec()`), the viewer opens as that dialog's child, so it is usable while the dialog is open |

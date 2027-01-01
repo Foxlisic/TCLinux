@@ -180,6 +180,8 @@ class Host:
         self.main.statusBar().showMessage(text, ms)
 
     def run_in_terminal(self, fs, cwd, command, hold):
+        if self.main.settings.get("plugins_in_console", True) and self.main.run_in_console(fs, cwd, command):
+            return
         script = hold_script(command, cwd) if hold else f"cd {shlex.quote(cwd)} && {command}"
         if fs.local:
             cmd, where = terminal_command(self.main.settings, ["sh", "-c", script]), cwd
