@@ -1779,7 +1779,11 @@ class MainWindow(QMainWindow):
 
     def op_new_file(self):
         """Shift+F4: спросить имя, создать пустой файл (если его ещё нет) и открыть в редакторе."""
-        if not self.files_only("Создание файла"):
+        in_arc = self.in_archive()
+        if not in_arc and not self.files_only("Создание файла"):
+            return
+        t = self.archive_target(self.active.fs, self.active.path) if in_arc else None
+        if in_arc and not t:
             return
         it = self.active.tree.currentItem()
         default = os.path.basename(it.data(0, ROLE_PATH)) if it and not it.data(0, ROLE_ISDIR) else ""
@@ -1791,6 +1795,13 @@ class MainWindow(QMainWindow):
         path = posixpath.normpath(posixpath.join(a.path, name))
         if a.fs.isdir(path):
             QMessageBox.warning(self, "TCLinux", f"Это каталог:\n{a.uri(path)}")
+            return
+        if in_arc:
+            if a.fs.lexists(path) or self.change_archive(
+                    t, "Создание файла в архиве", path,
+                    lambda ui, local, label: arcwrite.FileMaker(ui, local, path, label)):
+                if self.in_archive():                  # архив переоткрыт — у панели уже новая ФС
+                    self.open_remote(a.fs, path, editor=True)
             return
         if not a.fs.lexists(path):
             try:
@@ -2360,7 +2371,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def archive_writable(fs):
-        """Эту панель-архив можно менять: F4, F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
+        """Эту панель-архив можно менять: F4, Shift+F4, F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
         return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
                 and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
 
@@ -3452,13 +3463,15 @@ class MainWindow(QMainWindow):
         return isinstance(self.active.fs, ArchiveFS) and scheme(self.active.fs) == "arc"
 
     def change_archive(self, target, title, path, make):
-        """Переписать архив активной панели и поставить курсор на path (или на его каталог в текущем)."""
+        """Переписать архив активной панели и поставить курсор на path (или на его каталог в текущем).
+        -> True, если получилось."""
         a = self.active
         errors = self.rewrite_archive(target[0], target[1], title, make)
         self.after_op(errors)
         rel = posixpath.relpath(path, a.path)
         if not errors and not rel.startswith(".."):
             a.load(a.path, select=rel.split("/")[0])
+        return not errors
 
     def delete_in_archive(self):
         """F8 в панели архива: пересобрать zip/tar без помеченного. Корзины здесь нет."""

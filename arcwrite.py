@@ -1,5 +1,5 @@
 """Запись в архивы: упаковать (Alt+F5), дописать в открытый архив (F5), удалить из него (F8),
-переименовать (Shift+F6), создать каталог (F7) и вернуть правку файла (F4). Только zip и tar(.gz/.bz2/.xz),
+переименовать (Shift+F6), создать каталог (F7) или файл (Shift+F4) и вернуть правку файла (F4). Только zip и tar(.gz/.bz2/.xz),
 только стандартная библиотека (zipfile, tarfile).
 
 Главное правило — данные не теряются:
@@ -20,6 +20,7 @@
 import copy
 import errno
 import hashlib
+import io
 import os
 import posixpath
 import stat as st
@@ -521,7 +522,27 @@ class DirMaker(Packer):
             raise fileops.OpError(f"{self.label}: архива уже нет")
         old = self._old_members()
         self._check_free(name, old)
-        return old, [self._dir_item(name)], set()
+        return old, [self._new_item(name)], set()
+
+    def _new_item(self, name):
+        return self._dir_item(name)
+
+
+class _Nothing:
+    """Источник пустого файла."""
+    @staticmethod
+    def open_read(_path):
+        return io.BytesIO()
+
+
+class FileMaker(DirMaker):
+    """Создать в архиве пустой файл (можно dir/file.txt)."""
+    TITLE = "Создание файла в архиве"
+
+    def _new_item(self, name):
+        now = time.time()
+        return _Item(_Nothing, name, name, Entry(name=posixpath.basename(name), path="/" + name,
+                                                 mode=st.S_IFREG | 0o644, size=0, mtime=now, atime=now))
 
 
 def digest(f) -> str:

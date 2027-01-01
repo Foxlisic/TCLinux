@@ -42,3 +42,7 @@
 - `audioview.py`: `AudioView` на `QMediaPlayer`; QtMultimedia импортируется только на первом музыкальном файле и необязателен (`available()`). Ошибка открытия приходит асинхронно сигналом `failed` — просмотрщик уходит в hex.
 - `viewer.py`: вид `audio` на той же клавише `4`; листание картинок и треков — общий `_step()`. `settings.py`: `player`.
 - Упаковка: QtMultimedia в рекомендуемых. Тест: `tests/test_audioview.py` (играет WAV и без звуковой карты).
+
+## 2027-01-01: Shift+F4 внутри архива (версия 1.25.0)
+- `arcwrite.py`: `FileMaker` (наследник `DirMaker`) кладёт пустой файл; `tclinux.py`: ветка в `op_new_file`, дальше — обычный `open_remote` со слежением. `change_archive()` возвращает успех.
+- Ctrl+M в архиве не делаем: пользователю не нужно.

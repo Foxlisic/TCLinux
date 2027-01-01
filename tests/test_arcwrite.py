@@ -5,7 +5,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
 import arcwrite, fileops
-from arcwrite import Deleter, DirMaker, Packer, Renamer, Updater, writable_format
+from arcwrite import Deleter, DirMaker, FileMaker, Packer, Renamer, Updater, writable_format
 from errors import Cancelled
 from vfs import LOCAL
 
@@ -304,6 +304,16 @@ try:
         assert t.getmember(long).mtime > 1e9
     assert Updater(UI(), nope, "/a", new).run() and not os.path.exists(nope)
     assert not [f for f in os.listdir(tmp) if f.endswith(".tclinux-tmp")]
+
+    # ---------- новый пустой файл ----------
+    for suf in (".zip", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"):
+        arc = os.path.join(tmp, "new" + suf)
+        assert not Packer(UI(), arc, [S("a.txt"), S("dir")]).run()
+        assert not FileMaker(UI(), arc, "/dir/нов/f.txt").run() and read(arc, "dir/нов/f.txt") == ""
+        assert read(arc, "dir/b.txt") == "B" * 5000
+        before = open(arc, "rb").read()
+        for bad in ("/a.txt", "/dir", "/a.txt/x", "/", "/a\\b"):
+            assert FileMaker(UI(), arc, bad).run() and open(arc, "rb").read() == before, (suf, bad)
 
     # не тот формат
     try:

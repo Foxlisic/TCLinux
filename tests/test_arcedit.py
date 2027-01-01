@@ -129,6 +129,32 @@ try:
     save(one, "нет"); poll()
     assert not w.watches and "sub/one.txt" not in zipfile.ZipFile(arc).namelist() and not warned
 
+    # Shift+F4: новый файл — создан, открыт, сохранения доходят; отмена, каталог, уже есть
+    reply = [None]
+    w.ask_text = lambda *a, **k: reply[0]
+    edit(arc, "/sub", "two.txt")
+    n = len(opened)
+    w.op_new_file()
+    reply[0] = "/sub"
+    w.op_new_file()
+    assert len(opened) == n and "Это каталог" in warned.pop()
+    reply[0] = "new.txt"
+    w.op_new_file()
+    assert len(opened) == n + 1 and inside("sub/new.txt") == "" and L.current_path() == "/sub/new.txt"
+    save(opened[-1], "новый"); poll()
+    assert inside("sub/new.txt") == "новый" and L.path == "/sub"
+    w.op_new_file()                                        # уже есть — та же копия, содержимое цело
+    assert opened[-1] == opened[-2] and inside("sub/new.txt") == "новый" and open(opened[-1]).read() == "новый"
+    reply[0] = "deep/er/x.txt"
+    w.op_new_file()
+    save(opened[-1], "глубоко"); poll()
+    assert inside("sub/deep/er/x.txt") == "глубоко" and L.current_path() == "/sub/deep"
+    reply[0] = "two.txt/x"
+    n = len(opened)
+    w.op_new_file()
+    assert len(opened) == n and "а не каталог" in warned.pop() and not warned
+    w.watches.clear()
+
     # не записалось: предупреждение одно, при выходе — ещё попытка и честный текст
     x = edit(arc, "/", "x")
     shutil.move(arc, arc + ".away")
@@ -173,6 +199,9 @@ try:
     L.enter()
     L.load("/", fs=L.fs, select="one.txt")
     w.op_edit()
+    assert len(opened) == n and "только для чтения" in warned[-1]
+    warned.clear()
+    w.op_new_file()
     assert len(opened) == n and "только для чтения" in warned[-1]
     print("arcedit ok")
 finally:
