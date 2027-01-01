@@ -11,6 +11,7 @@
 | Пакет | Зачем | Без него |
 |---|---|---|
 | `PySide6` | интерфейс (Qt6) | **не запустится** |
+| QtMultimedia | музыка в F3 (в PySide6 из pip уже есть; в apt — `python3-pyside6.qtmultimedia`) | музыка открывается в hex |
 | `pygments` | подсветка кода в F3 | код открывается как текст |
 | `paramiko` | SFTP-панели, SSH-туннель к БД | нет SFTP и баз через SSH |
 | `pymysql` | MySQL / MariaDB | нет подключений MySQL |
@@ -30,7 +31,7 @@ PYTHON=~/.venvs/tclinux/bin/python ./install.sh        # ярлык — с эт�
 **Вариант 2 — пакеты дистрибутива** (Debian 13+ / Ubuntu 25.04+; в Ubuntu 24.04 PySide6 в репозитории нет — там venv):
 
 ```bash
-sudo apt install python3-pyside6.qtwidgets python3-pygments python3-paramiko \
+sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtmultimedia python3-pygments python3-paramiko \
                  python3-pymysql python3-psycopg python3-keyring
 ./install.sh
 ```
@@ -504,7 +505,17 @@ SELECT created_at, author, db_user, table_name, action, status FROM tclinux_ddl_
 | Картинка (PNG, JPEG, GIF, WebP, SVG, BMP, ICO, TIFF…) | `4` (у картинок — сразу) |
 | Картинка: соседняя в папке / вписать ↔ 100% / поворот | `N`/`P` (Пробел/Backspace), `F` (двойной щелчок), `R`/`L` |
 | Картинка: масштаб | `Ctrl+колесо` (к точке под мышью), `Ctrl+=`/`Ctrl+-`, `Ctrl+0` — вписать; тащить мышью — сдвиг |
+| Музыка (MP3, WAV, FLAC, OGG, Opus, M4A…) | `4` (сразу играет) |
+| Музыка: пауза / перемотка / сначала | `Пробел` / `←` `→` — 5 с, с `Shift` — 30 с / `Home` |
+| Музыка: громкость / без звука | `↑` `↓`, колесо / `M` |
+| Музыка: соседний трек / играть подряд | `N` `P` / `A` |
 | Закрыть | `Esc` / `F10` |
+
+**Музыка.** F3 на музыкальном файле сразу его играет; закрыл окно — замолчал, открыл второй — первый встал
+на паузу. Видны обложка (из файла или `cover.jpg`/`folder.jpg` рядом), название, исполнитель, альбом;
+русские теги в cp1251 исправляются. «Подряд» (`A`) — после трека следующий в папке, курсор в панели идёт
+следом; громкость и «подряд» запоминаются. С сервера и из архива — временная копия, только этот файл. Не
+проигрывается — hex с пояснением. Трекерную музыку (`.mod`, `.xm`) и чиптюны (`.ay`, `.pt3`) Qt не умеет.
 
 **Картинки.** F3 на картинке сразу показывает её (вид `4`) — всем, что умеет сам Qt, без внешних
 программ: PNG, JPEG, GIF (с анимацией), WebP, SVG, BMP, ICO, TIFF, TGA… Картинка под чужим
@@ -564,7 +575,7 @@ texlive-lang-cyrillic` или `sudo apt install weasyprint python3-markdown`.
   `tests/test_trdos.py`, `tests/test_sqlite.py`); правила — `PLUGIN.md`.
 - `dbfs.FileDbFS` / `dbdrv.FileSession` — файл базы (SQLite) как панель базы поверх драйвера из плагина (API 8).
 - `arcfs.py` — архив как каталог «только чтение» поверх читателя из плагина; `errors.py` — общие исключения.
-- `imageview.py` — картинки в просмотрщике (вид 4).
+- `imageview.py` — картинки, `audioview.py` — музыка в просмотрщике (вид 4).
 - `dirsize.py` — размер папок в фоне (Пробел); `syncdirs.py` / `sync_dialog.py` — синхронизация каталогов.
 - `renamer.py` / `rename_dialog.py` — групповое переименование (Ctrl+M): маски и безопасное выполнение / окно.
 - `outline.py` / `outline_view.py` — «Структура» в просмотрщике: формат и проверка дерева, заголовки md /

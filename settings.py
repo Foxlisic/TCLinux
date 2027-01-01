@@ -23,6 +23,7 @@ DEFAULTS = {
     "panel_font_size": 10,
     "viewer_font": "",               # пусто — системный моноширинный
     "viewer_font_size": 12,
+    "player": {"volume": 80, "next": False},   # музыка в F3: громкость, играть ли подряд
     "show_hidden": False,
     "log_name": "",                  # подпись в журнале изменений структуры БД (кто сделал)
     "splitter": 0.5,                 # доля ширины левой панели

@@ -1,4 +1,5 @@
-"""F3 — просмотрщик в духе Lister: текст (1) / markdown или подсветка кода (2) / hex (3), кодировки, поиск.
+"""F3 — просмотрщик в духе Lister: текст (1) / markdown или подсветка кода (2) / hex (3) /
+картинки и музыка (4), кодировки, поиск.
 
 Файл не читается целиком: он отображается в память (mmap), и hex-режим рисует
 только видимые строки, поэтому открывается мгновенно даже файл на десятки ГБ.
@@ -19,6 +20,7 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFon
 from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFileDialog, QInputDialog, QMainWindow,
                                QMessageBox, QPlainTextEdit, QStackedWidget, QTextBrowser, QTextEdit)
 
+import audioview
 import imageview
 import outline
 import syntax
@@ -253,6 +255,12 @@ class ViewerWindow(QMainWindow):
         self.image = imageview.ImageView()         # вид «4»: картинки (масштаб — свой, шрифт не трогает)
         self.image.changed.connect(lambda: self._status())
         self.image.navigate.connect(self.step_image)
+        h = self.host
+        self.audio = audioview.AudioView(h.settings["player"] if h else None)    # вид «4» для музыки
+        self.audio_prefs = dict(self.audio.prefs)
+        self.audio.changed.connect(lambda: self._status())
+        self.audio.navigate.connect(self.step_audio)
+        self.audio.failed.connect(self._audio_failed)
         self._apply_size(mono.pointSize() if mono.pointSize() > 0 else DEFAULT_SIZE)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.text)
@@ -260,6 +268,7 @@ class ViewerWindow(QMainWindow):
         self.stack.addWidget(self.code)
         self.stack.addWidget(self.hexv)
         self.stack.addWidget(self.image)
+        self.stack.addWidget(self.audio)
         self.setCentralWidget(self.stack)
         # «Структура» справа: символы кода (плагины, API 7) или заголовки markdown (сами)
         self.outline = OutlineDock(self)
@@ -302,11 +311,17 @@ class ViewerWindow(QMainWindow):
         sample = bytes(self.map[:65536])
         self.encoding = guess_encoding(sample)
         self.text_loaded_as = self.md_loaded_as = self.code_loaded_as = self.image_loaded = None
+        self.audio_loaded = None
+        self.image_note = ""
         self.lexer = syntax.lexer_for(path, sample.decode(self.encoding, errors="replace"))
         self.hl = None
         self.code_note = ""
         self.hex_pos = 0                          # откуда искать дальше в hex
         self.is_image = imageview.is_image(self.source, sample) or imageview.is_image(path, sample)
+        self.is_audio = not self.is_image and (audioview.is_audio(self.source, sample)
+                                               or audioview.is_audio(path, sample)) and self.size > 0
+        if self.is_audio and not audioview.available():
+            self.is_audio, self.image_note = False, audioview.NO_MODULE
         if hasattr(self, "md"):
             self.md.document().setBaseUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(path)) + "/"))
         self.setWindowTitle(f"Просмотр — {self.source}")   # для файла с сервера — его адрес
@@ -315,6 +330,8 @@ class ViewerWindow(QMainWindow):
     def _default_mode(self, sample):
         if self.is_image:
             return "image"
+        if self.is_audio:
+            return "audio"
         if looks_binary(sample):
             return "hex"
         if os.path.splitext(self.path)[1].lower() in MD_EXT:
@@ -326,10 +343,17 @@ class ViewerWindow(QMainWindow):
         if self.source != self.path:
             self._status("листать можно картинки на диске (с сервера — только эту)")
             return
+        self._step(delta, imageview.is_image, ("последняя", "первая"), "картинка")
+
+    def step_audio(self, delta, auto=False):
+        """Соседний трек в той же папке; auto — предыдущий доиграл сам."""
+        self._step(delta, audioview.is_audio, ("последний", "первый"), "трек")
+
+    def _step(self, delta, match, edge, what):
         folder = os.path.dirname(os.path.abspath(self.path))
         try:
             names = sorted((n for n in os.listdir(folder)
-                            if imageview.is_image(n) and os.path.isfile(os.path.join(folder, n))), key=str.lower)
+                            if match(n) and os.path.isfile(os.path.join(folder, n))), key=str.lower)
         except OSError:
             return
         cur = os.path.basename(self.path)
@@ -337,7 +361,7 @@ class ViewerWindow(QMainWindow):
             return
         i = names.index(cur) + delta
         if not 0 <= i < len(names):
-            self._status("это " + ("последняя" if delta > 0 else "первая") + " картинка в папке")
+            self._status(f"это {edge[0 if delta > 0 else 1]} {what} в папке")
             return
         new = os.path.join(folder, names[i])
         try:
@@ -347,7 +371,7 @@ class ViewerWindow(QMainWindow):
             return
         mark = getattr(self.host, "viewer_moved", None)
         if mark:
-            mark(new)                             # курсор в панели — на ту же картинку, как в TC
+            mark(new)                             # курсор в панели — на тот же файл, как в TC
         self.set_mode(self._default_mode(sample))
 
     def _place(self):
@@ -373,6 +397,8 @@ class ViewerWindow(QMainWindow):
     def zoom(self, delta):
         if self.mode == "image":                  # у картинки свой масштаб (шрифт не трогаем)
             self.image.zoom({0: 0, 1: 1.25, -1: 0.8}[delta])
+            return
+        if self.mode == "audio":
             return
         new = DEFAULT_SIZE if delta == 0 else self.font_size + delta
         if new != self.font_size:
@@ -416,8 +442,8 @@ class ViewerWindow(QMainWindow):
         self.a_md = self._act(m, "Подсветка кода / Markdown", ["2"],
                               lambda: self.set_mode("code" if self.lexer else "md"), True)
         self.a_hex = self._act(m, "Hex", ["3"], lambda: self.set_mode("hex"), True)
-        self.a_img = self._act(m, "Картинка", ["4"], lambda: self.set_mode("image") if self.is_image else None,
-                               True)
+        self.a_img = self._act(m, "Картинка / проигрыватель", ["4"], lambda: self.set_mode(
+            "image" if self.is_image else "audio") if self.is_image or self.is_audio else None, True)
         for a in (self.a_text, self.a_md, self.a_hex, self.a_img):
             g.addAction(a)
         m.addSeparator()
@@ -478,10 +504,16 @@ class ViewerWindow(QMainWindow):
                 return self.set_mode("hex")
             self.stack.setCurrentWidget(self.image)
             self.a_img.setChecked(True)
+        elif mode == "audio":
+            if self.audio_loaded != self.path:        # вернулись из hex — играет дальше, не сначала
+                self.audio_loaded = self.path
+                self.audio.load(self.path, os.path.basename(self.source), neighbours=self.source == self.path)
+            self.stack.setCurrentWidget(self.audio)
+            self.a_img.setChecked(True)
         else:
             self.stack.setCurrentWidget(self.hexv)
             self.a_hex.setChecked(True)
-        self.a_img.setEnabled(self.is_image)
+        self.a_img.setEnabled(self.is_image or self.is_audio)
         self.a_pdf.setEnabled(mode == "md")
         self.stack.currentWidget().setFocus()
         self._status()
@@ -496,6 +528,14 @@ class ViewerWindow(QMainWindow):
             return False
         self.image_loaded = self.path
         return True
+
+    def _audio_failed(self, why):
+        """Не музыка (или неизвестный кодек) — hex с пояснением."""
+        self.is_audio = False
+        self.image_note = f"не проигрывается: {why}"
+        if self.mode == "audio":
+            self.set_mode("hex")
+        self.a_img.setEnabled(False)
 
     def _load_text(self):
         if self.text_loaded_as == self.encoding:
@@ -833,6 +873,11 @@ class ViewerWindow(QMainWindow):
         self.code.setLineWrapMode(mode)
 
     def _status(self, extra=""):
+        if self.mode == "audio":
+            parts = [self.audio.info, human(self.size),
+                     "Пробел — пауза, ←/→ — перемотка, ↑/↓ — громкость, N/P — соседние, A — подряд"]
+            self.statusBar().showMessage("   |   ".join(p for p in parts + [extra] if p))
+            return
         if self.mode == "image":
             iv = self.image
             s = iv.image.size()
@@ -865,6 +910,9 @@ class ViewerWindow(QMainWindow):
         if self.mode == "image":
             self._status("в картинке искать нечего — текст (1) или hex (3)")
             return
+        if self.mode == "audio":
+            self._status("в музыке искать нечего — hex (3)")
+            return
         s, ok = QInputDialog.getText(self, "Поиск", "Искать:", text=self.needle)
         if ok and s:
             self.needle = s
@@ -872,7 +920,7 @@ class ViewerWindow(QMainWindow):
             self.find_next(False, first=True)
 
     def find_next(self, backward, first=False):
-        if self.mode == "image":
+        if self.mode in ("image", "audio"):
             return
         if not self.needle:
             self.find()
@@ -913,6 +961,9 @@ class ViewerWindow(QMainWindow):
 
     def closeEvent(self, e):
         self.image.clear()                   # остановить анимацию
+        self.audio.clear()                   # и музыку
+        if self.host and self.audio.prefs != self.audio_prefs:
+            self.host.save_settings()        # громкость и «подряд»
         self._outline_poll.stop()
         self._outline_future = None
         self.hexv.data = b""                 # отцепить view до закрытия mmap

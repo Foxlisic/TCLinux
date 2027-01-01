@@ -1588,7 +1588,7 @@ class MainWindow(QMainWindow):
         return QFont(self.settings["panel_font"], self.settings["panel_font_size"])
 
     def viewer_moved(self, path):
-        """F3 листает картинки (N/P) — курсор в панели идёт следом, как в TC."""
+        """F3 листает картинки и музыку (N/P) — курсор в панели идёт следом, как в TC."""
         folder, name = posixpath.dirname(path), posixpath.basename(path)
         for p in self.all_panels():
             if p.fs is LOCAL and p.path == folder:
