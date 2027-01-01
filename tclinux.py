@@ -1273,6 +1273,14 @@ class PanelSide(QWidget):
         if obj is self.bar and ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.MiddleButton:
             self.close_tab(self.bar.tabAt(ev.position().toPoint()))
             return True
+        # Клик по вкладке активирует эту сторону. Делаем это по нажатию, до переключения: дальше
+        # _on_current увидит, что сторона активна, и переведёт фокус на новую вкладку. В самом
+        # _on_current нельзя — он срабатывает и на программное переключение (Ctrl+Shift+Up).
+        if obj is self.bar and ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton \
+                and self.bar.tabAt(ev.position().toPoint()) >= 0:
+            p = self.current()
+            self.main.set_active(p)
+            p.tree.setFocus()
         return super().eventFilter(obj, ev)
 
 

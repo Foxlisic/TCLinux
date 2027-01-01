@@ -18,3 +18,6 @@
 - `settings.py`, `settings_dialog.py`: подсказки «Ctrl+C» → «F2» в настройке терминала.
 - `PLUGIN.md`: F2 убрана из «free and recommended», внесена в занятые; `README.md`: у строки «Терминал…» появилась клавиша F2. `CHANGELOG.md` 1.20.2 + `version.py` → 1.20.2.
 - Конфликта не было: ни keyPressEvent, ни QShortcut на F2 в проекте не висело; viewer/db_viewer F2 не берут. Тесты в песочнице (без PySide6) прошли как раньше; test_outline.py и test_struct_log.py падали и до правок (нет PySide6/ctags).
+## 2027-01-01: клик по вкладке активирует панель (версия 1.20.3)
+- `tclinux.py`, `PanelSide.eventFilter`: левая кнопка по вкладке → `set_active` + фокус в список этой стороны до переключения вкладки. `_on_current` не менялся: он общий с программным переключением, которое активную сторону менять не должно.
+- Добавлен `tests/test_tabs.py`; `CHANGELOG.md`, `version.py` → 1.20.3.
