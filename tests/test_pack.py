@@ -1,10 +1,12 @@
 """Упаковка в окне: Alt+F5 / Ctrl+F5 (новый архив и дописать), F5 и Ctrl+V в открытый архив (панель
-переоткрывается и видит новое), F6 в архив — нельзя, вложенный и .gz — только чтение."""
+переоткрывается и видит новое), F8 — удалить из архива, F6 в архив — нельзя, вложенный и .gz — только чтение."""
 import gzip, os, shutil, sys, tarfile, tempfile, threading, zipfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtGui import QAction, QShortcut
     from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 except ImportError:
@@ -126,6 +128,40 @@ try:
     assert any("Упаковать" in a.text().replace("&", "") for a in m.actions())
     m.deleteLater()
 
+    # ---------- F8 в архиве ----------
+    asked = []
+    answer = [QMessageBox.No]
+    QMessageBox.exec = lambda box: (asked.append(box.text()), answer[0])[1]
+    w.set_active(R)
+    R.load("/sub", fs=R.fs, select="b.txt")
+    row = R.tree.indexOfTopLevelItem(R.tree.currentItem())
+    w.op_delete()
+    assert "left.zip" in asked[-1] and "b.txt" in [e.name for e in R.fs.listdir("/sub")]   # «Нет» — ничего
+    answer[0] = QMessageBox.Yes
+    warned.clear()
+    QTest.keyClick(R.tree, Qt.Key_Delete)
+    assert not warned and sorted(e.name for e in R.fs.listdir("/sub")) == ["a.txt", "c.txt"], (warned, R.fs.listdir("/sub"))
+    assert R.path == "/sub" and R.tree.indexOfTopLevelItem(R.tree.currentItem()) == row    # курсор рядом
+    m = w.build_context_menu(R, R.tree.currentItem())
+    on = {a.text().replace("&", "").split("…")[0]: a.isEnabled() for a in m.actions()}
+    assert on["Удалить"] and not on["Переименовать"], on
+    m.deleteLater()
+    R.marked = {"/sub/a.txt", "/sub/c.txt"}
+    w.op_delete()
+    assert R.path == "/sub" and R.fs.listdir("/sub") == []               # опустевшая папка осталась
+    L.load("/sub", fs=R.fs)                                              # вторая панель — в удаляемой папке
+    w.set_active(R)
+    R.load("/", fs=R.fs, select="sub")
+    w.op_delete()
+    assert L.path == "/" and sorted(e.name for e in L.fs.listdir("/")) == ["a.txt", "b.txt"]
+    L.load(left, fs=LOCAL)
+    # всё до последнего файла — и пустой tar остаётся открытым
+    R.load(right, fs=LOCAL, select="b.tar.gz")
+    R.enter()
+    R.load("/", fs=R.fs, select="b.txt")
+    w.op_delete()
+    assert not warned and isinstance(R.fs, ArchiveFS) and R.fs.listdir("/") == [], warned
+
     # ---------- только чтение: .gz и вложенный архив ----------
     R.load(right, fs=LOCAL, select="one.txt.gz")
     R.enter()
@@ -135,6 +171,12 @@ try:
     select(L, "b.txt")
     w.op_transfer(move=False, target=R.uri() + "/")
     assert warned and "только для чтения" in warned[-1], warned
+    w.set_active(R)
+    R.load("/", fs=R.fs, select="one.txt")
+    n = len(asked)
+    w.op_delete()
+    assert "только для чтения" in warned[-1] and len(asked) == n          # и удалять — не спрашивая
+    w.set_active(L)
     shutil.copy(arc, os.path.join(left, "inner.zip"))
     with zipfile.ZipFile(os.path.join(right, "outer.zip"), "w") as z:
         z.write(os.path.join(left, "inner.zip"), "inner.zip")
@@ -163,6 +205,11 @@ try:
     errs = w.pack_into(LOCAL, [os.path.join(left, "a.txt")], rfs, rarc)
     assert not errs and tarfile.open(rarc).getnames() == ["a.txt"], errs
     os.chmod(rarc, 0o600)
+    import arcwrite
+    rm = lambda *p: w.rewrite_archive(rfs, rarc, "x", lambda ui, loc, lab: arcwrite.Deleter(ui, loc, p, lab))
+    assert not w.pack_into(LOCAL, [os.path.join(left, "b.txt")], rfs, rarc)
+    assert not rm("/b.txt") and tarfile.open(rarc).getnames() == ["a.txt"]
+    assert rm("/b.txt")
     errs = w.pack_into(LOCAL, [os.path.join(left, "sub")], rfs, rarc, "deep")
     assert not errs and sorted(tarfile.open(rarc).getnames()) == ["a.txt", "deep/sub", "deep/sub/c.txt"], errs
     assert oct(os.stat(rarc).st_mode & 0o777) == "0o600"

@@ -1998,7 +1998,7 @@ class MainWindow(QMainWindow):
                 m.addAction("&Групповое переименование…\tCtrl+M", self.op_multirename).setEnabled(not ro)
                 a.setEnabled(not ro)
                 a = m.addAction("&Удалить…\tF8", self.op_delete)
-                a.setEnabled(not ro)
+                a.setEnabled(not ro or self.archive_writable(panel.fs))
             else:
                 a = m.addAction("Создать &каталог…\tF7", self.op_mkdir)
                 a.setEnabled(not ro)
@@ -2318,18 +2318,18 @@ class MainWindow(QMainWindow):
             return None
         outer_fs, outer = fs.outer_fs, fs.outer_path
         if isinstance(outer_fs, ArchiveFS):
-            QMessageBox.warning(self, "TCLinux", "Это архив внутри другого архива — дописывать в него не умею.\n"
-                                "Скопируй его наружу (F5), дополни и положи обратно.")
+            QMessageBox.warning(self, "TCLinux", "Это архив внутри другого архива — изменять его не умею.\n"
+                                "Скопируй его наружу (F5), измени и положи обратно.")
             return None
         if not arcwrite.writable_format(posixpath.basename(outer)):
-            QMessageBox.warning(self, "TCLinux", f"«{posixpath.basename(outer)}» — только для чтения: дописывать "
-                                "умею в zip и tar (.tar.gz, .tar.bz2, .tar.xz).")
+            QMessageBox.warning(self, "TCLinux", f"«{posixpath.basename(outer)}» — только для чтения: изменять "
+                                "умею только zip и tar (.tar.gz, .tar.bz2, .tar.xz).")
             return None
         return outer_fs, outer, posixpath.normpath(path).strip("/")
 
     @staticmethod
     def archive_writable(fs):
-        """В эту панель-архив можно дописывать (zip/tar, не вложенный)."""
+        """Из этой панели-архива можно удалять и в неё дописывать (zip/tar, не вложенный)."""
         return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
                 and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
 
@@ -2338,12 +2338,17 @@ class MainWindow(QMainWindow):
         Архив на сервере — скачиваем, собираем рядом, заливаем атомарно. -> список ошибок."""
         if scheme(arc_fs) == "db" or isinstance(arc_fs, ArchiveFS):
             return ["Архив должен лежать на диске или на сервере (не внутри другого архива)."]
-        label = arc_fs.uri(arc_path)
         srcs = [(src_fs if scheme(src_fs) != "list" else LOCAL, p) for p in sources]
+        return self.rewrite_archive(arc_fs, arc_path, "Упаковка",
+                                    lambda ui, local, label: arcwrite.Packer(ui, local, srcs, base, label))
+
+    def rewrite_archive(self, arc_fs, arc_path, title, make):
+        """Переписать архив: make(ui, локальный путь, подпись) -> Packer/Deleter. -> список ошибок."""
+        label = arc_fs.uri(arc_path)
 
         def work(ui):
             if arc_fs.local:
-                return arcwrite.Packer(ui, arc_path, srcs, base, label).run()
+                return make(ui, arc_path, label).run()
             # своё имя: не путать с копией, через которую архив открыт в панели
             t = self.temp_path(arc_fs, arc_path)
             local = os.path.join(os.path.dirname(t), "pack-" + os.path.basename(t))   # суффикс — формат
@@ -2354,7 +2359,7 @@ class MainWindow(QMainWindow):
                     mode = fileops.download(ui, arc_fs, arc_path, local).mode
                 except FileNotFoundError:
                     pass                               # архива ещё нет — создадим
-                packer = arcwrite.Packer(ui, local, srcs, base, label)
+                packer = make(ui, local, label)
                 errs = packer.run()
                 if packer.written:
                     fileops.upload_replace(ui, local, arc_fs, arc_path, mode)
@@ -2366,7 +2371,7 @@ class MainWindow(QMainWindow):
                     pass
 
         try:
-            errors = self.bg("Упаковка", work)
+            errors = self.bg(title, work)
         except fileops.Cancelled:
             errors = ["Операция прервана — архив не изменён"]
         except OSError as e:
@@ -2379,8 +2384,13 @@ class MainWindow(QMainWindow):
         old = REGISTRY.find("arc:" + fs.uri(path) + "#")
         if not isinstance(old, ArchiveFS):
             return
-        affected = [(p, p.path if p.fs is old else "/") for p in self.all_panels()
-                    if isinstance(p.fs, ArchiveFS) and old in p.fs.chain()]
+        affected = []                                  # (панель, каталог, имя под курсором, строка)
+        for p in self.all_panels():
+            if isinstance(p.fs, ArchiveFS) and old in p.fs.chain():
+                cur = p.tree.currentItem()
+                affected.append((p, p.path if p.fs is old else "/",
+                                 posixpath.basename(cur.data(0, ROLE_PATH)) if cur and cur.data(0, ROLE_SORT) != ".." else None,
+                                 p.tree.indexOfTopLevelItem(cur) if cur else 0))
         clip = getattr(self, "file_clip", None)
         if clip and isinstance(clip["fs"], ArchiveFS) and old in clip["fs"].chain():
             self.file_clip = None                      # в буфере — файлы из старой версии архива
@@ -2396,15 +2406,15 @@ class MainWindow(QMainWindow):
         fmt = self.plugins.archive_format(posixpath.basename(path))
         if affected and fmt:
             new = self.mount_archive(fs, path, fmt)
-        for p, inner in affected:
+        for p, inner, name, row in affected:
             if new is None:
                 p.load(posixpath.dirname(path), fs=fs, select=posixpath.basename(path))
                 continue
-            try:
-                ok = new.isdir(inner)
-            except OSError:
-                ok = False
-            p.load(inner if ok else "/", fs=new)
+            folder = new.existing_dir(inner)           # каталог удалили — поднимаемся, как на диске
+            if folder == inner:
+                p.load(inner, select=name, row=row, fs=new)
+            else:
+                p.load(folder, fs=new)
 
     def op_pack(self):
         if not self.files_only("Упаковка", write=False):
@@ -3318,7 +3328,29 @@ class MainWindow(QMainWindow):
         self.active.load(self.active.path, select=first)
 
     # ---------- F8 / Shift+F8 / Del ----------
+    def delete_in_archive(self):
+        """F8 в панели архива: пересобрать zip/tar без помеченного. Корзины здесь нет."""
+        a = self.active
+        src = a.selected_paths()
+        if not src:
+            return
+        t = self.archive_target(a.fs, a.path)
+        if not t:
+            return
+        arc_fs, arc, _ = t
+        box = QMessageBox(QMessageBox.Question, "Удаление из архива",
+                          f"Удалить БЕЗВОЗВРАТНО {self.describe(src)} из архива «{posixpath.basename(arc)}»?",
+                          QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No)
+        if box.exec() != QMessageBox.Yes:
+            return
+        self.after_op(self.rewrite_archive(arc_fs, arc, "Удаление из архива",
+                                           lambda ui, local, label: arcwrite.Deleter(ui, local, src, label)))
+
     def op_delete(self, permanent: bool = False):
+        if isinstance(self.active.fs, ArchiveFS) and scheme(self.active.fs) == "arc":
+            self.delete_in_archive()
+            return
         if not self.files_only("Удаление"):
             return
         src = self.active.selected_paths()

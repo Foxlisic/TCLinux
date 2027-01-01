@@ -5,7 +5,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
 import arcwrite, fileops
-from arcwrite import Packer, writable_format
+from arcwrite import Deleter, Packer, writable_format
 from errors import Cancelled
 from vfs import LOCAL
 
@@ -156,6 +156,67 @@ try:
     errs = Packer(CancelUI(), arc, [S("dir")], base="again").run()
     assert "прервана" in errs[0] and open(arc, "rb").read() == before
     assert not [f for f in os.listdir(tmp) if f.endswith(".tclinux-tmp")]
+
+    # ---------- удаление ----------
+    for suf in (".zip", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"):
+        arc = os.path.join(tmp, "del" + suf)
+        assert not Packer(UI(), arc, [S("a.txt"), S("dir"), S("link")]).run()
+        errs = Deleter(UI(), arc, ["/a.txt"]).run()
+        assert not errs and names(arc) == ["dir/", "dir/b.txt", "dir/loop", "dir/sub/", "dir/sub/c.sh", "link"], (suf, errs)
+        before = open(arc, "rb").read()
+        for bad in ("/a.txt", "/", "/di"):                            # нет такого, корень, часть имени
+            errs = Deleter(UI(), arc, [bad]).run()
+            assert errs and open(arc, "rb").read() == before, (suf, bad)
+        errs = Deleter(CancelUI(), arc, ["/link"]).run()
+        assert "прервана" in errs[0] and open(arc, "rb").read() == before
+        assert not Deleter(UI(), arc, ["/dir/sub"]).run()             # каталог — со всем содержимым
+        assert names(arc) == ["dir/", "dir/b.txt", "dir/loop", "link"] and read(arc, "dir/b.txt") == "B" * 5000
+        assert not Deleter(UI(), arc, ["/dir", "/link"]).run() and names(arc) == []
+        assert not Packer(UI(), arc, [S("a.txt")]).run() and names(arc) == ["a.txt"]   # в пустой — снова можно
+    assert not [f for f in os.listdir(tmp) if f.endswith(".tclinux-tmp")]
+
+    # zip: каталог без своей записи не исчезает; комментарий цел; повторы имени уходят все
+    arc = os.path.join(tmp, "nodirs.zip")
+    with zipfile.ZipFile(arc, "w") as z:
+        z.comment = "привет".encode()
+        z.writestr("d/e/one", "1"); z.writestr("d\\e\\two", "2"); z.writestr("dd", "x")
+    assert not Deleter(UI(), arc, ["/d/e/one", "/d/e/two"]).run()
+    assert names(arc) == ["d/e/", "dd"] and zipfile.ZipFile(arc).comment.decode() == "привет"
+    arc = os.path.join(tmp, "dup.tar")
+
+    def put(t, name, data=None, link=None):
+        ti = tarfile.TarInfo(name)
+        if link:
+            ti.type, ti.linkname = tarfile.LNKTYPE, link
+            return t.addfile(ti)
+        ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+    with tarfile.open(arc, "w") as t:
+        put(t, "./f", b"old"); put(t, "f", b"new"); put(t, "../up", b"u"); put(t, "g", b"g")
+    assert not Deleter(UI(), arc, ["/f"]).run() and names(arc) == ["../up", "g"]
+
+    # tar: удалили (или заменили) файл, на который есть жёсткие ссылки, — их данные целы
+    long = "очень-длинное-имя-" * 12
+    for how in ("delete", "replace"):
+        arc = os.path.join(tmp, how + "-hard.tar.gz")
+        with tarfile.open(arc, "w:gz", format=tarfile.PAX_FORMAT) as t:
+            put(t, long, b"DATA" * 1000); put(t, "h1", link=long); put(t, "h2", link=long); put(t, "z", b"z")
+        if how == "delete":
+            assert not Deleter(UI(), arc, ["/" + long]).run()
+        else:
+            open(os.path.join(tmp, "x", "r"), "w").write("R")
+            with tarfile.open(arc, "w:gz") as t:
+                put(t, "r", b"DATA" * 1000); put(t, "h1", link="r"); put(t, "h2", link="r"); put(t, "z", b"z")
+            assert not Packer(UI(), arc, [(LOCAL, os.path.join(tmp, "x", "r"))]).run()
+            assert read(arc, "r") == "R"
+        assert read(arc, "h1") == read(arc, "h2") == "DATA" * 1000 and read(arc, "z") == "z"
+        with tarfile.open(arc) as t:
+            assert t.getmember("h1").isreg() and t.getmember("h2").linkname == "h1"
+
+    errs = Deleter(UI(), enc, ["/s.txt"]).run()
+    assert "зашифрован" in errs[0]
+    nope = os.path.join(tmp, "nope.zip")
+    assert Deleter(UI(), nope, ["/a"]).run() and not os.path.exists(nope)
 
     # не тот формат
     try:

@@ -1,4 +1,4 @@
-"""Запись в архивы: упаковать (Alt+F5) и дописать в открытый архив (F5). Только zip и tar(.gz/.bz2/.xz),
+"""Запись в архивы: упаковать (Alt+F5), дописать в открытый архив (F5) и удалить из него (F8). Только zip и tar(.gz/.bz2/.xz),
 только стандартная библиотека (zipfile, tarfile).
 
 Главное правило — данные не теряются:
@@ -16,6 +16,7 @@
 Сюда приходят только локальные пути архива; скачать с сервера / залить обратно — забота вызывающего
 (tclinux.py), так же как для открытия архивов.
 """
+import copy
 import errno
 import os
 import posixpath
@@ -24,6 +25,8 @@ import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
+import lzma
 
 from arcfs import clean_name
 from errors import Cancelled
@@ -76,6 +79,8 @@ class Packer:
     base — каталог внутри архива, куда класть ('' — в корень). ui — как у fileops (begin/progress/
     ask_overwrite/end). run() -> список ошибок (пустой — всё хорошо). Cancelled — архив не тронут."""
 
+    TITLE = "Упаковка"
+
     def __init__(self, ui, target: str, sources, base: str = "", label: str = ""):
         self.ui, self.target = ui, target
         self.fmt = writable_format(target)
@@ -126,7 +131,7 @@ class Packer:
             with zipfile.ZipFile(self.target) as z:
                 for i in z.infolist():
                     if i.flag_bits & 0x1:
-                        raise fileops.OpError("В архиве есть зашифрованные файлы — дописывать в него не умею "
+                        raise fileops.OpError("В архиве есть зашифрованные файлы — изменять его не умею "
                                               "(пересобрать без пароля нельзя).")
                     n = clean_name(i.filename)
                     if n:
@@ -186,20 +191,31 @@ class Packer:
             self.policy = ans
         return ans
 
+    def _changes(self):
+        """Что меняем: (старые элементы, что добавить, какие старые имена выкинуть) или None — нечего."""
+        items = self._plan()
+        if self.target_inside(items):
+            raise fileops.OpError("Нельзя упаковать архив сам в себя.")
+        old = self._old_members()
+        items, drop = self._resolve_conflicts(items, old)
+        if not items:
+            if not self.errors:
+                self.errors.append("Нечего добавлять — всё пропущено")
+            return None
+        return old, items, drop
+
+    def _dropped(self, name, is_dir, drop):
+        return not is_dir and clean_name(name) in drop      # при замене файла записи каталогов не трогаем
+
     # ---------- запуск ----------
     def run(self) -> list[str]:
-        self.ui.begin("Упаковка", 0)
+        self.ui.begin(self.TITLE, 0)
         tmp = None
         try:
-            items = self._plan()
-            if self.target_inside(items):
-                raise fileops.OpError("Нельзя упаковать архив сам в себя.")
-            old = self._old_members()
-            items, drop = self._resolve_conflicts(items, old)
-            if not items:
-                if not self.errors:
-                    self.errors.append("Нечего добавлять — всё пропущено")
+            changes = self._changes()
+            if changes is None:
                 return self.errors
+            old, items, drop = changes
             new_bytes = sum(it.entry.size for it in items if it.entry.is_reg and not it.entry.is_link)
             old_bytes = sum(v[1] for n, v in old.items() if not v[0] and n not in drop)
             self.total = new_bytes + old_bytes
@@ -227,7 +243,8 @@ class Packer:
             self.errors.append("Операция прервана — архив не изменён")
         except fileops.OpError as e:
             self.errors.append(str(e))
-        except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError) as e:
+        except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError, zlib.error, lzma.LZMAError,
+                NotImplementedError) as e:          # NotImplementedError — сжатие, которого zipfile не знает
             self.errors.append(f"{self.label}: {getattr(e, 'strerror', None) or e} — архив не изменён")
         finally:
             if tmp:
@@ -262,8 +279,9 @@ class Packer:
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as out:
             if os.path.exists(self.target):
                 with zipfile.ZipFile(self.target) as old:
+                    out.comment = old.comment
                     for i in old.infolist():
-                        if clean_name(i.filename) in drop:
+                        if self._dropped(i.filename, i.is_dir(), drop):
                             continue
                         ni = _copy_zipinfo(i)
                         if i.is_dir():
@@ -306,13 +324,30 @@ class Packer:
         comp = self.fmt.partition(":")[2]
         with tarfile.open(tmp, "w:" + comp if comp else "w", format=tarfile.PAX_FORMAT) as out:
             if os.path.exists(self.target):
+                moved = {}                           # выкинутое имя -> жёсткая ссылка, которой достались данные
                 with tarfile.open(self.target, "r:*") as old:
                     for m in old:
-                        if clean_name(m.name) in drop and not m.isdir():
+                        if self._dropped(m.name, m.isdir(), drop):
                             continue
-                        if m.isreg():
+                        if m.islnk() and clean_name(m.linkname) in drop:
+                            # данные лежали под выкинутым именем: первая ссылка становится файлом,
+                            # остальные — ссылками на неё; иначе их содержимое пропало бы
+                            gone = clean_name(m.linkname)
+                            if gone in moved:
+                                out.addfile(_relink(m, moved[gone]))
+                                continue
+                            try:
+                                src = old.extractfile(m)
+                            except KeyError:
+                                src = None
+                            if src is None:
+                                out.addfile(m)       # ссылка и так была битой — оставляем как есть
+                                continue
+                            out.addfile(_as_file(m, src.seek(0, os.SEEK_END)), _rewound(src, self, m.name))
+                            moved[gone] = m.name
+                        elif m.isreg():
                             src = old.extractfile(m)         # дырки sparse разворачиваются здесь
-                            out.addfile(_unsparse(m) if m.issparse() else m, _Counting(src, self, m.name))
+                            out.addfile(_as_file(m, m.size) if m.issparse() else m, _Counting(src, self, m.name))
                         else:
                             out.addfile(m)       # каталоги, ссылки, устройства — как были
             for it in items:
@@ -353,6 +388,43 @@ class Packer:
             self._tick(label, len(buf))
 
 
+class Deleter(Packer):
+    """Удалить из архива `target` элементы `paths` (пути внутри, каталоги — со всем содержимым).
+
+    Тот же порядок, что у Packer: новый архив без них — рядом, затем подмена целиком. Каталог уходит
+    вместе с тем, чего в панели не видно (ссылки, спецфайлы), файл — со всеми повторами своего имени
+    (иначе «всплыла» бы старая версия). Элементы с опасными именами («..») не затрагиваются."""
+    TITLE = "Удаление из архива"
+
+    def __init__(self, ui, target: str, paths, label: str = ""):
+        super().__init__(ui, target, [], "", label)
+        self.paths = list(paths)
+
+    def _dropped(self, name, is_dir, drop):
+        return clean_name(name) in drop
+
+    def _changes(self):
+        old = self._old_members()
+        drop, parents = set(), set()
+        for path in self.paths:
+            name = clean_name(path)                  # корень ("/") — None: «удалить всё» так не бывает
+            hit = {n for n in old if n == name or n.startswith(name + "/")} if name else set()
+            if not hit:
+                self.errors.append(f"{self.label} → {name or path}: в архиве этого уже нет")
+                continue
+            drop |= hit
+            parents.add(posixpath.dirname(name))
+        if not drop:
+            return None
+        # каталог, из которого удалили всё, остаётся: в zip/tar своей записи у него могло не быть
+        items, now = [], time.time()
+        for d in sorted(parents - {""}):
+            if not any(n == d or n.startswith(d + "/") for n in old if n not in drop):
+                items.append(_Item(None, "", d, Entry(name=posixpath.basename(d), path="/" + d,
+                                                      mode=st.S_IFDIR | 0o755, size=0, mtime=now, atime=now)))
+        return old, items, drop
+
+
 class _Counting:
     """Поток-обёртка для tarfile.addfile: прогресс и «Отмена» между блоками."""
 
@@ -366,11 +438,26 @@ class _Counting:
         return buf
 
 
-def _unsparse(m):
+def _rewound(src, packer, label):
+    src.seek(0)
+    return _Counting(src, packer, label)
+
+
+def _relink(m, linkname):
+    """Та же жёсткая ссылка, но на другое имя."""
+    c = copy.copy(m)
+    c.linkname = linkname
+    c.pax_headers = {k: v for k, v in m.pax_headers.items() if k != "linkpath"}
+    return c
+
+
+def _as_file(m, size):
+    """Обычный файл с именем и атрибутами m (из sparse-файла или жёсткой ссылки)."""
     c = tarfile.TarInfo(m.name)
-    for a in ("size", "mtime", "mode", "uid", "gid", "uname", "gname"):
+    c.size = size
+    for a in ("mtime", "mode", "uid", "gid", "uname", "gname"):
         setattr(c, a, getattr(m, a))
-    c.pax_headers = {k: v for k, v in m.pax_headers.items() if not k.startswith("GNU.sparse")}
+    c.pax_headers = {k: v for k, v in m.pax_headers.items() if not k.startswith("GNU.sparse") and k not in ("size", "linkpath")}
     c.type = tarfile.REGTYPE
     return c
 

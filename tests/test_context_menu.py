@@ -151,7 +151,7 @@ def register(api):
     L.tree.setCurrentItem(item(L, "in.txt"))
     m = w.build_context_menu(L, item(L, "in.txt"))
     assert act(m, "&Копировать").isEnabled() and not act(m, "&Вырезать").isEnabled()
-    assert not act(m, "&Удалить…").isEnabled()
+    assert act(m, "&Удалить…").isEnabled()                                # zip/tar — удалить можно (1.21)
     assert act(m, "Вст&авить").isEnabled() == (w.clip_get() is not None)    # в zip/tar — дописать (1.11)
     w.clip_put(L, cut=False)
     L.go_up()

@@ -40,7 +40,8 @@ class TarReader:
         self.reopen = _decompressor(path)
         with self.reopen() as f:                 # сразу понятная ошибка, если это не tar
             head = f.read(512)
-        if len(head) < 512 or head[257:262] != b"ustar" and not _old_tar(head):
+        empty = head == bytes(512)               # архив без элементов: сразу нулевые блоки конца
+        if len(head) < 512 or not empty and head[257:262] != b"ustar" and not _old_tar(head):
             raise ValueError("это не tar-архив (или он повреждён)")
 
     def entries(self):
