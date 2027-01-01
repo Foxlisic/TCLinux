@@ -19,6 +19,7 @@ import time
 from datetime import datetime
 
 import fileops
+import folds
 from console import Console
 from msgbar import MessageBar
 from version import APP_NAME, __version__
@@ -176,6 +177,7 @@ ROLE_SORT = Qt.UserRole + 2
 ROLE_WRITABLE = Qt.UserRole + 3
 ROLE_LINK = Qt.UserRole + 5            # это символическая ссылка (на папку — Alt+Shift+Enter её не считает)
 ROLE_DIRSIZE = Qt.UserRole + 4         # посчитанный размер папки (Space) — для итогов в строке состояния
+ROLE_FOLD = Qt.UserRole + 6             # имя группы свёрнутых файлов: строка — псевдопапка (folds.py)
 ROLE_STATUS = Qt.UserRole + 20          # пометка от плагина (panel_status): "modified", "untracked"…
 
 
@@ -199,6 +201,10 @@ class FileItem(QTreeWidgetItem):
         if a_up or b_up:
             # Qt при убывающей сортировке инвертирует результат — компенсируем
             return a_up if asc else b_up
+
+        a_fold, b_fold = bool(self.data(0, ROLE_FOLD)), bool(other.data(0, ROLE_FOLD))
+        if a_fold != b_fold:                            # свёрнутые — сразу под [..], над папками
+            return a_fold if asc else b_fold
 
         a_dir, b_dir = self.data(0, ROLE_ISDIR), other.data(0, ROLE_ISDIR)
         if a_dir != b_dir:
@@ -242,7 +248,8 @@ class PathEdit(QLineEdit):
     def show_path(self):
         """Путь панели + заметка плагина («main ↑2») — только для показа, не для правки."""
         note = getattr(self.panel, "status_note", "")
-        self.setText(self.panel.uri() + (f"   ⎇ {note}" if note else ""))
+        fold = self.panel.fold
+        self.setText(self.panel.uri() + (f"   ▸ {fold}" if fold else "") + (f"   ⎇ {note}" if note else ""))
         self.setCursorPosition(0)
 
     def start_edit(self):
@@ -301,6 +308,8 @@ class FilePanel(QFrame):
         self.icons = icons
         self.tab_name = ""                 # "" — имя вкладки по каталогу
         self.side = None                   # PanelSide, в которой живёт панель
+        self.folds = []                    # свёрнутое в этом каталоге: [(имя, [файлы])]
+        self.fold = ""                     # показываем только эту группу ("" — каталог целиком)
 
         self.header = PathEdit(self)
 
@@ -349,8 +358,9 @@ class FilePanel(QFrame):
         return self.fs.uri(self.path if path is None else path)
 
     def load(self, path: str, select: str | None = None, row: int = 0, keep_marks: bool = False,
-             fs: FS | None = None, marks: set | None = None):
-        """Открыть каталог. fs — сменить файловую систему (например, с сервера домой)."""
+             fs: FS | None = None, marks: set | None = None, fold: str | None = None):
+        """Открыть каталог. fs — сменить файловую систему (например, с сервера домой). fold — группа свёрнутых
+        файлов ("" — весь каталог); не указана — какая была, а если select свёрнут — та, где он."""
         fs = fs or self.fs
         path = posixpath.normpath(path)
         if self._wrong_kind(fs) and self.side is not None:
@@ -360,6 +370,12 @@ class FilePanel(QFrame):
         entries = self._fetch(fs, path)
         if entries is None:
             return
+        self.folds = self._read_folds(fs, path, entries)
+        if fold is None:
+            fold = self.fold if path == self.path and fs is self.fs else ""
+            if select and not select.startswith(folds.MARK) and any(e.name == select for e in entries):
+                fold = folds.group_of(self.folds, select) or ""
+        self.fold = fold if any(g == fold for g, _ in self.folds) else ""
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
         if marks:                                 # тот же каталог в переоткрытом архиве
             old_marks = marks
@@ -383,8 +399,20 @@ class FilePanel(QFrame):
                 up.setData(c, ROLE_SORT, "..")
             self.tree.addTopLevelItem(up)
 
+        hide = {f for _, files in self.folds for f in files}
+        inside = set(dict(self.folds)[self.fold]) if self.fold else None
+        if not self.fold:
+            here = {e.name for e in entries if self.show_hidden or not self._is_hidden(e)}
+            for g, files in self.folds:
+                it = self._fold_item(g, sum(f in here for f in files))
+                if it.data(0, ROLE_PATH) in old_marks:
+                    self.marked.add(it.data(0, ROLE_PATH))
+                self._paint(it)
+                self.tree.addTopLevelItem(it)
         for e in entries:
             if self._is_hidden(e) and not self.show_hidden:
+                continue
+            if e.name not in inside if inside is not None else e.name in hide:
                 continue
             it = self._make_item(e)
             if e.path in old_marks:
@@ -404,6 +432,39 @@ class FilePanel(QFrame):
         w = self.window()
         if getattr(w, "plugins", None) is not None and scheme(self.fs) != "db":
             w.plugins.request_status(self)    # пометки плагинов (git…) — в фоне, придут позже
+
+    def can_fold(self):
+        """Здесь можно сворачивать: обычный каталог на диске или на сервере."""
+        return (self.fs is LOCAL or scheme(self.fs) == "sftp") and not isinstance(self, ConsolePanel)
+
+    def _read_folds(self, fs, path, entries):
+        if not (fs is LOCAL or scheme(fs) == "sftp") or not any(e.name == folds.CONF for e in entries):
+            return []
+        try:
+            if fs.local:
+                if not os.path.isfile(os.path.join(path, folds.CONF)):     # канал и т. п. — не читать: зависнем
+                    return []
+                return folds.read(fs, path)[1]
+            return run_bg(self.window(), f"Чтение {fs.uri(path)}", lambda ui: folds.read(fs, path)[1], delay=0.3)
+        except (folds.Broken, OSError, fileops.Cancelled):
+            return []                                   # показываем каталог как есть; причину скажем при изменении
+
+    def _fold_item(self, name, n):
+        it = FileItem([f"[{name}]", "", f"{n} шт.", "", ""])
+        it.setIcon(COL_NAME, self.icons.folder)
+        it.setData(0, ROLE_FOLD, name)
+        it.setData(0, ROLE_PATH, posixpath.join(self.path, folds.MARK + name))    # заведомо не настоящий путь
+        it.setData(0, ROLE_ISDIR, True)
+        it.setData(0, ROLE_LINK, False)
+        for c, v in ((COL_NAME, name.lower()), (COL_EXT, ""), (COL_SIZE, n), (COL_DATE, 0), (COL_ATTR, "")):
+            it.setData(c, ROLE_SORT, v)
+        it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
+        it.setToolTip(COL_NAME, "Свёрнутые файлы: Enter — показать, Shift+F6 — переименовать, F8 — развернуть\n"
+                                "Сами файлы лежат в этой же папке")
+        f = QFont(self.tree.font())
+        f.setBold(True)
+        it.setFont(COL_NAME, f)
+        return it
 
     # --- части load(), которые панель базы переопределяет ---
     HEADERS = ["Имя", "Тип", "Размер", "Дата", "Атрибуты"]
@@ -483,7 +544,7 @@ class FilePanel(QFrame):
         if it and it.data(0, ROLE_SORT) != "..":
             name = posixpath.basename(it.data(0, ROLE_PATH))
         path = self.fs.existing_dir(self.path)   # каталог удалили/переместили — поднимаемся
-        self.load(path, select=name, row=row, keep_marks=True)
+        self.load(path, select=name, row=row, keep_marks=True, fold=self.fold if path == self.path else None)
 
     def _select_name(self, name: str | None, row: int = 0):
         n = self.tree.topLevelItemCount()
@@ -497,19 +558,27 @@ class FilePanel(QFrame):
                     break
         self.tree.setCurrentItem(self.tree.topLevelItem(target))
 
-    def selected_paths(self) -> list[str]:
-        """Помеченные (в порядке на экране), а если пометок нет — файл под курсором."""
-        res = []
-        for i in range(self.tree.topLevelItemCount()):
-            it = self.tree.topLevelItem(i)
-            if it.data(0, ROLE_PATH) in self.marked:
-                res.append(it.data(0, ROLE_PATH))
-        if res:
-            return res
+    def _selected_items(self):
+        res = [it for it in self._items() if it.data(0, ROLE_PATH) in self.marked]
         it = self.tree.currentItem()
-        if it and it.data(0, ROLE_SORT) != "..":
-            return [it.data(0, ROLE_PATH)]
-        return []
+        return res or ([it] if it and it.data(0, ROLE_SORT) != ".." else [])
+
+    def selected_paths(self, inside=True) -> list[str]:
+        """Помеченные (в порядке на экране), а если пометок нет — файл под курсором. Свёрнутая группа — это её
+        файлы (inside=False — группы пропустить)."""
+        res = []
+        for it in self._selected_items():
+            g = it.data(0, ROLE_FOLD)
+            if not g:
+                res.append(it.data(0, ROLE_PATH))
+            elif inside:
+                paths = (posixpath.join(self.path, f) for f in dict(self.folds).get(g, []))
+                res += [p for p in paths if self.fs.lexists(p)]
+        return res
+
+    def selected_folds(self) -> list[str]:
+        """Имена выбранных групп свёрнутых файлов."""
+        return [it.data(0, ROLE_FOLD) for it in self._selected_items() if it.data(0, ROLE_FOLD)]
 
     # ---------- действия ----------
     def enter(self, item=None):
@@ -519,6 +588,8 @@ class FilePanel(QFrame):
         p = item.data(0, ROLE_PATH)
         if item.data(0, ROLE_SORT) == "..":
             self.go_up()
+        elif item.data(0, ROLE_FOLD):
+            self.load(self.path, fold=item.data(0, ROLE_FOLD))
         elif scheme(self.fs) == "list" and self.path == "/":
             self.window().reveal(LOCAL, p, enter_dir=bool(item.data(0, ROLE_ISDIR)))   # список -> к самому файлу
         elif item.data(0, ROLE_ISDIR):
@@ -527,6 +598,9 @@ class FilePanel(QFrame):
             self.window().open_file(self, p)     # плагины → список → архив как папка → приложение системы
 
     def go_up(self):
+        if self.fold:                            # из свёрнутых — в тот же каталог, курсор на группе
+            self.load(self.path, select=folds.MARK + self.fold, fold="")
+            return
         if getattr(self.fs, "file_db", False) and self.path in ("/", self.fs.home):
             w = self.window()                     # файл базы (SQLite): из main — к файлу, курсор на нём
             if hasattr(w, "leave_db_file"):
@@ -545,7 +619,7 @@ class FilePanel(QFrame):
         if not it or it.data(0, ROLE_SORT) == "..":
             return
         p = it.data(0, ROLE_PATH)
-        if size and it.data(0, ROLE_ISDIR):
+        if size and it.data(0, ROLE_ISDIR) and not it.data(0, ROLE_FOLD):
             self.request_size(p)
         if p in self.marked:
             self.marked.discard(p)
@@ -574,7 +648,7 @@ class FilePanel(QFrame):
         n = 0
         for it in self._items():
             # ссылки на папки — только явно (Space): за ними бывает /usr или весь диск
-            if it.data(0, ROLE_ISDIR) and not it.data(0, ROLE_LINK):
+            if it.data(0, ROLE_ISDIR) and not it.data(0, ROLE_LINK) and not it.data(0, ROLE_FOLD):
                 self.request_size(it.data(0, ROLE_PATH))
                 n += 1
         if not n:
@@ -625,6 +699,25 @@ class FilePanel(QFrame):
             if it.data(0, ROLE_SORT) != "..":
                 yield it
 
+    def _click_mark(self, ev):
+        """Ctrl+щелчок — пометить или снять пометку, Shift+щелчок — пометить от курсора до этой строки."""
+        it = self.tree.itemAt(ev.position().toPoint())
+        if it is None:
+            return False
+        self.tree.setFocus()
+        rows = [self.tree.indexOfTopLevelItem(x or it) for x in (self.tree.currentItem(), it)]
+        if ev.modifiers() == Qt.ControlModifier:
+            rows = rows[1:] * 2
+        on = ev.modifiers() == Qt.ShiftModifier or it.data(0, ROLE_PATH) not in self.marked
+        for i in range(min(rows), max(rows) + 1):
+            x = self.tree.topLevelItem(i)
+            if x.data(0, ROLE_SORT) != "..":
+                (self.marked.add if on else self.marked.discard)(x.data(0, ROLE_PATH))
+                self._paint(x)
+        self.tree.setCurrentItem(it)
+        self.update_status()
+        return True
+
     def _set_marks(self, fn):
         """fn(item, is_dir, marked) -> True/False — новая пометка элемента."""
         for it in self._items():
@@ -654,7 +747,7 @@ class FilePanel(QFrame):
 
         def fn(it, is_dir, marked):
             name = posixpath.basename(it.data(0, ROLE_PATH))
-            m = dmatch if is_dir else fmatch
+            m = None if it.data(0, ROLE_FOLD) else dmatch if is_dir else fmatch
             return on if m is not None and m(name) else marked
         self._set_marks(fn)
 
@@ -691,8 +784,13 @@ class FilePanel(QFrame):
     def _paint(self, it):
         p = it.data(0, ROLE_PATH)
         tag = it.data(0, ROLE_STATUS)
+        if it.data(0, ROLE_FOLD):
+            for c in range(5):
+                it.setBackground(c, QBrush(C.FOLD_BG))
         if p in self.marked:
             color = C.FG_MARKED
+        elif it.data(0, ROLE_FOLD):
+            color = C.FOLD_FG
         elif tag:
             color = getattr(C, "ST_" + tag.upper(), C.FG_FILE)
         elif os.path.basename(p).startswith("."):
@@ -731,13 +829,15 @@ class FilePanel(QFrame):
             self.header.show_path()
 
     def update_status(self):
-        files = dirs = total = msize = mfiles = mdirs = 0
+        files = dirs = total = msize = mfiles = mdirs = folded = 0
         for i in range(self.tree.topLevelItemCount()):
             it = self.tree.topLevelItem(i)
             if it.data(0, ROLE_SORT) == "..":
                 continue
             p = it.data(0, ROLE_PATH)
-            if it.data(0, ROLE_ISDIR):
+            if it.data(0, ROLE_FOLD):
+                folded += it.data(COL_SIZE, ROLE_SORT)
+            elif it.data(0, ROLE_ISDIR):
                 dirs += 1
                 mdirs += p in self.marked
                 ds = it.data(0, ROLE_DIRSIZE)
@@ -753,12 +853,17 @@ class FilePanel(QFrame):
                     msize += sz
         self.status.setText(
             f"{msize // 1024:,} K из {total // 1024:,} K, файлов: {mfiles} из {files}, "
-            f"папок: {mdirs} из {dirs}".replace(",", " ")
+            f"папок: {mdirs} из {dirs}".replace(",", " ") + (f"  свёрнуто: {folded}" if folded else "")
         )
 
     def current_path(self) -> str | None:
+        """Под курсором (для [..] — каталог выше); на свёрнутой группе — None: это не файл."""
         it = self.tree.currentItem()
-        return it.data(0, ROLE_PATH) if it else None
+        return it.data(0, ROLE_PATH) if it and not it.data(0, ROLE_FOLD) else None
+
+    def current_fold(self) -> str:
+        it = self.tree.currentItem()
+        return it.data(0, ROLE_FOLD) or "" if it else ""
 
     # ---------- активность ----------
     def _update_header(self):
@@ -802,6 +907,9 @@ class FilePanel(QFrame):
         t = ev.type()
         if t in (QEvent.FocusIn, QEvent.MouseButtonPress):
             self.activated.emit(self)
+        if t == QEvent.MouseButtonPress and obj is self.tree.viewport() and ev.button() == Qt.LeftButton \
+                and ev.modifiers() in (Qt.ControlModifier, Qt.ShiftModifier) and self._click_mark(ev):
+            return True
         if obj is self.tree and t == QEvent.KeyPress:
             if self._key_hook(ev):
                 return True
@@ -1157,7 +1265,7 @@ class ConsolePanel(FilePanel):
         self.update_status()
 
     # ---------- как обычная панель ----------
-    def load(self, path, select=None, row=0, keep_marks=False, fs=None, marks=None):
+    def load(self, path, select=None, row=0, keep_marks=False, fs=None, marks=None, fold=None):
         fs, path = fs or self.fs, posixpath.normpath(path)
         if self.console is None:                        # ещё создаёмся
             self.path = path
@@ -1428,13 +1536,14 @@ class PanelSide(QWidget):
                     ofs, opath = outer.outer_fs, outer.outer_path
                 return ofs.uri(posixpath.dirname(opath))
             return p.uri()
-        return [{"path": where(p), "name": p.tab_name, **({"console": True} if isinstance(p, ConsolePanel) else {})}
+        return [{"path": where(p), "name": p.tab_name, **({"console": True} if isinstance(p, ConsolePanel) else {}),
+                 **({"fold": p.fold} if p.fold else {})}
                 for p in self.panels()], self.bar.currentIndex()
 
     # ---------- внутреннее ----------
     def _label(self, p):
         i = self.index_of(p)
-        auto = posixpath.basename(p.path) or "/"
+        auto = p.fold or posixpath.basename(p.path) or "/"
         if getattr(p.fs, "file_db", False) and p.path in ("/", p.fs.home):
             auto = p.fs.alias                     # «main» ничего не скажет — имя файла
         self.bar.setTabText(i, (p.tab_name or auto).replace("&", "&&"))
@@ -1554,7 +1663,9 @@ class MainWindow(QMainWindow):
             cli = cli and (cli if "://" in cli else os.path.abspath(os.path.expanduser(cli)))
             saved = [{"path": cli, "name": ""}] if cli else clean_tabs(tabs.get(key))
             for t in saved or [{"path": default, "name": ""}]:
-                side.add_tab(t["path"], t["name"], activate=False, console=t.get("console", False))
+                p = side.add_tab(t["path"], t["name"], activate=False, console=t.get("console", False))
+                if t.get("fold"):
+                    p.load(p.path, fold=t["fold"])
             cur = tabs.get(f"{key}_current", 0) if not cli else 0
             side.bar.setCurrentIndex(min(max(cur, 0), side.bar.count() - 1))
 
@@ -1668,6 +1779,8 @@ class MainWindow(QMainWindow):
         add(m, "Выделить &всё\tCtrl+A", lambda: self.active.mark_all(True))
         add(m, "Сн&ять всё\tCtrl+Num −", lambda: self.active.mark_all(False))
         add(m, "&Инвертировать (файлы)\tNum *", lambda: self.active.invert_marks())
+        m.addSeparator()
+        add(m, "Свернуть в&ыделенное", self.op_fold)
         m = mb.addMenu("&Команды")
         add(m, "&Консоль в панели", self.op_console_tab, "Ctrl+O", own=True)
         add(m, "Консоль на всё &окно", self.toggle_console, "Ctrl+Shift+O", own=True)
@@ -2032,6 +2145,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "TCLinux", f"Не удалось создать:\n{a.uri(path)}\n\n{e.strerror or e}")
                 return
         first = posixpath.relpath(path, a.path).split("/")[0]
+        if not any(posixpath.basename(it.data(0, ROLE_PATH)) == first for it in a._items()):
+            self.into_fold(a.fs, a.path, [first])
         self.other().reload()
         self.active.load(self.active.path, select=first)
         self.open_in_editor(a.fs, path)
@@ -2326,9 +2441,12 @@ class MainWindow(QMainWindow):
         """Ctrl+Up — каталог под курсором в новой вкладке (на файле — текущий каталог).
         Ctrl+Shift+Up — то же, но в соседней панели."""
         it = self.active.tree.currentItem()
-        path = it.data(0, ROLE_PATH) if it and it.data(0, ROLE_ISDIR) else self.active.path
+        fold = self.active.current_fold()
+        path = it.data(0, ROLE_PATH) if it and it.data(0, ROLE_ISDIR) and not fold else self.active.path
         side = (self.rside if self.active.side is self.lside else self.lside) if other_side else self.active.side
-        side.add_tab(path, "", index=side.bar.currentIndex() + 1, activate=True, fs=self.active.fs)
+        new = side.add_tab(path, "", index=side.bar.currentIndex() + 1, activate=True, fs=self.active.fs)
+        if fold:
+            new.load(new.path, fold=fold)
         if other_side:                    # фокус остаётся в нашей панели, как в TC
             self.active.tree.setFocus()
 
@@ -2437,6 +2555,14 @@ class MainWindow(QMainWindow):
         db = scheme(panel.fs) == "db"
         ro = bool(getattr(panel.fs, "readonly", False))
         on_file = item is not None and item.data(0, ROLE_SORT) != ".."
+        if on_file and item.data(0, ROLE_FOLD) and not panel.marked:
+            m.addAction("&Открыть\tEnter", lambda: panel.enter(item))
+            m.addSeparator()
+            m.addAction("&Копировать файлы", lambda: self.clip_put(panel, cut=False))
+            m.addSeparator()
+            m.addAction("&Переименовать…\tShift+F6", self.op_rename)
+            m.addAction("&Развернуть: файлы вернутся в список\tF8", self.op_delete)
+            return m
         if not db:
             if on_file:
                 in_list = scheme(panel.fs) == "list" and panel.path == "/"
@@ -2457,6 +2583,17 @@ class MainWindow(QMainWindow):
                 m.addAction("&Групповое переименование…\tCtrl+M", self.op_multirename).setEnabled(not ro)
                 a = m.addAction("&Удалить…\tF8", self.op_delete)
                 a.setEnabled(not ro or self.archive_writable(panel.fs))
+                if panel.can_fold():
+                    m.addSeparator()
+                    if panel.fold:
+                        m.addAction("В&ернуть в общий список", self.op_unfold_files)
+                    else:
+                        m.addAction("Свер&нуть файлы", self.op_fold)
+                    others = [g for g, _ in panel.folds if g != panel.fold]
+                    if others:
+                        sub = m.addMenu("Пере&нести в" if panel.fold else "&Добавить к свёрнутым")
+                        for g in others:
+                            sub.addAction(g.replace("&", "&&"), lambda g=g: self.op_fold(g))
             else:
                 a = m.addAction("Создать &каталог…\tF7", self.op_mkdir)
                 a.setEnabled(not ro or self.archive_writable(panel.fs))
@@ -2546,6 +2683,10 @@ class MainWindow(QMainWindow):
         if cut and not errors:                     # перенесли — в буфере больше нечего вставлять
             self.file_clip = None
             QApplication.clipboard().clear()
+        if cut:
+            self.folds_gone(src_fs, paths)
+        if panel.fold:
+            self.into_fold(panel.fs, panel.path, [posixpath.basename(d) for _, d in pairs])
         self.after_op(errors)
         self.set_active(panel)
         panel.load(panel.path, select=posixpath.basename(pairs[0][1]))
@@ -3769,6 +3910,112 @@ class MainWindow(QMainWindow):
     def describe(paths):
         return f"«{os.path.basename(paths[0])}»" if len(paths) == 1 else f"{len(paths)} объект(ов)"
 
+    # ---------- свёрнутые файлы (folds.py) ----------
+    def change_folds(self, fs, folder, fn) -> bool:
+        """Прочитать .tclinux.conf каталога, изменить группы функцией fn и записать."""
+        def work(_ui):
+            doc, groups = folds.read(fs, folder)
+            new = fn(groups)
+            if new != groups:
+                folds.write(fs, folder, doc, new)
+        try:
+            self.bg("Свёрнутые файлы", work)
+        except fileops.Cancelled:
+            return False
+        except folds.Broken as e:
+            QMessageBox.warning(self, "TCLinux", f"{e}\n\nФайл испорчен или не от TCLinux, поэтому не изменён:\n"
+                                f"{fs.uri(posixpath.join(folder, folds.CONF))}")
+            return False
+        except OSError as e:
+            QMessageBox.warning(self, "TCLinux", f"Не удалось записать {fs.uri(posixpath.join(folder, folds.CONF))}\n\n"
+                                f"{e.strerror or e}")
+            return False
+        return True
+
+    def _refold(self, a, **how):
+        """Показать изменения: активная панель — как просили, соседняя — если там тот же каталог."""
+        a.marked.clear()
+        a.load(a.path, **how)
+        o = self.other()
+        if o.fs is a.fs and o.path == a.path and not isinstance(o, ConsolePanel):
+            o.reload()
+
+    def op_fold(self, group=None):
+        """Свернуть выделенное: в новую группу или в group."""
+        a = self.active
+        if not a.can_fold():
+            self.statusBar().showMessage("Сворачивать можно в обычной папке — на диске или на сервере", 5000)
+            return
+        names = [posixpath.basename(p) for p in a.selected_paths(inside=False)]
+        names = [n for n in names if folds.good_item(n)]
+        if not names:
+            return
+        name = group or folds.default_name(a.folds)
+        if self.change_folds(a.fs, a.path, lambda g: folds.add(g, name, names)):
+            self._refold(a, select=folds.MARK + name, fold="")
+            self.statusBar().showMessage(f"Свёрнуто: {len(names)} — «{name}» (Shift+F6 — переименовать, F8 — развернуть)", 8000)
+
+    def op_unfold_files(self):
+        """Внутри группы: вернуть выделенное в общий список."""
+        a = self.active
+        names = [posixpath.basename(p) for p in a.selected_paths()]
+        if a.fold and names and self.change_folds(a.fs, a.path, lambda g: folds.take(g, names)):
+            self._refold(a, fold=a.fold)
+
+    def _unfold_groups(self, a, names) -> bool:
+        """F8 на группе: убрать её, файлы снова видны в каталоге. Сами файлы не трогаем."""
+        n = sum(len(files) for g, files in a.folds if g in names)
+        what = f"«{names[0]}»" if len(names) == 1 else f"групп: {len(names)}"
+        if QMessageBox.question(self, "Развернуть", f"Развернуть {what}?\n\nФайлы ({n}) останутся на месте и снова "
+                                "будут видны в папке.") != QMessageBox.Yes:
+            return False
+        first = next((files[0] for g, files in a.folds if g in names and files), None)
+        if not self.change_folds(a.fs, a.path, lambda g: folds.drop(g, names)):
+            return False
+        keep = set(a.marked)
+        self._refold(a, select=first, fold="")
+        a.marked = {it.data(0, ROLE_PATH) for it in a._items()} & keep      # помеченные рядом файлы — остались
+        for it in a._items():
+            a._paint(it)
+        a.update_status()
+        return True
+
+    def _rename_fold(self, a, old):
+        new = self.ask_text("Переименование", f"Новое имя для свёрнутых «{old}»:", old)
+        if not new or new == old:
+            return
+        new = new.strip()
+        if not folds.good_name(new) or any(g == new for g, _ in a.folds):
+            QMessageBox.warning(self, "TCLinux", f"Имя «{new}» уже есть у других свёрнутых файлов."
+                                if any(g == new for g, _ in a.folds) else "Имя не годится: без «/» и не длиннее 200 знаков.")
+            return
+        if self.change_folds(a.fs, a.path, lambda g: folds.rename_group(g, old, new)):
+            self._refold(a, select=folds.MARK + new, fold="")
+
+    def folds_moved(self, fs, folder, moved):
+        """Файлы каталога переименованы — в группах тоже. moved — {старое имя: новое}."""
+        p = self.active
+        if p.fs is fs and p.path == folder and any(folds.group_of(p.folds, n) for n in moved):
+            self.change_folds(fs, folder, lambda g: folds.rename_items(g, moved))
+
+    def into_fold(self, fs, folder, names):
+        """Новые файлы появились в каталоге, у которого открыта группа, — туда их и положить, иначе их не видно."""
+        p = next((p for p in (self.active, self.other()) if p.fs is fs and p.path == folder), None)
+        if p is None or not p.fold:
+            return
+        group = p.fold
+        self.change_folds(fs, folder, lambda g: folds.add(
+            g, group, [n for n in names if fs.lexists(posixpath.join(folder, n))]))
+
+    def folds_gone(self, fs, paths):
+        """Файлы удалены или перенесены отсюда — из групп их тоже убрать (опустевшая группа исчезнет)."""
+        for a in (self.active, self.other()):
+            names = [posixpath.basename(p) for p in paths if posixpath.dirname(p) == a.path] if a.fs is fs else []
+            if any(folds.group_of(a.folds, n) for n in names):
+                self.change_folds(fs, a.path, lambda g: folds.take(
+                    g, [n for n in names if not fs.lexists(posixpath.join(a.path, n))]))
+                return
+
     # ---------- F5 / F6 / Shift+F6 ----------
     def op_transfer(self, move: bool, target: str | None = None):
         if scheme(self.active.fs) == "db" and not move:
@@ -3809,7 +4056,10 @@ class MainWindow(QMainWindow):
                 return
             t = self.archive_target(dst_fs, posixpath.dirname(pairs[0][1]))
             if t:
-                self.after_op(self.pack_into(a.fs, [s for s, _ in pairs], *t, move=move))
+                errors = self.pack_into(a.fs, [s for s, _ in pairs], *t, move=move)
+                if move:
+                    self.folds_gone(a.fs, src)
+                self.after_op(errors)
             return
         if getattr(dst_fs, "readonly", False):
             QMessageBox.warning(self, "TCLinux", "Только для чтения — класть сюда файлы нельзя.")
@@ -3819,6 +4069,14 @@ class MainWindow(QMainWindow):
             return
         errors = self.bg("Перемещение" if move else "Копирование",
                          lambda ui: fileops.Transfer(ui, move, a.fs, dst_fs).run(pairs))
+        where = posixpath.dirname(pairs[0][1])
+        if move and dst_fs is a.fs and where == a.path:
+            self.folds_moved(a.fs, a.path, {posixpath.basename(s): posixpath.basename(d) for s, d in pairs
+                                            if not a.fs.lexists(s)})
+        else:
+            self.into_fold(dst_fs, where, [posixpath.basename(d) for _, d in pairs])
+            if move:
+                self.folds_gone(a.fs, src)
         self.after_op(errors)
         if len(pairs) == 1 and dst_fs is a.fs and posixpath.dirname(pairs[0][1]) == a.path:
             # переименовали на месте — курсор на новое имя
@@ -3847,8 +4105,11 @@ class MainWindow(QMainWindow):
         t = self.archive_target(self.active.fs, self.active.path) if in_arc else None
         if in_arc and not t:
             return
+        if self.active.current_fold():
+            self._rename_fold(self.active, self.active.current_fold())
+            return
         it = self.active.current_path()
-        if not it or it == posixpath.dirname(self.active.path):   # [..]
+        if not it or self.active.tree.currentItem().data(0, ROLE_SORT) == "..":
             return
         old = os.path.basename(it)
         new = self.ask_text("Переименование", f"Новое имя для «{old}»:", old)
@@ -3900,6 +4161,8 @@ class MainWindow(QMainWindow):
             if err:
                 QMessageBox.warning(self, "Откат переименования", err)
             else:
+                if "names" in last:
+                    self.folds_moved(fs, *last["names"])
                 self.last_rename = None
                 self.statusBar().showMessage(f"Откатено: {n}", 6000)
             a.reload()
@@ -3920,6 +4183,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Переименовано: {n}. Передумал — Ctrl+M → «Откатить последнее»", 8000)
         # пометки и курсор — на те же файлы под новыми именами
         moved = {it.old: it.new for it in items if it.changed} if not err else {}
+        if moved:
+            names = {posixpath.basename(k): posixpath.basename(v) for k, v in moved.items()}
+            self.folds_moved(fs, folder, names)
+            self.last_rename["names"] = (folder, {v: k for k, v in names.items()})
         cur = a.current_path()
         a.marked = {moved.get(p, p) for p in paths} if len(paths) > 1 else set()
         a.load(folder, select=posixpath.basename(moved.get(cur, cur)) if cur else None, keep_marks=True)
@@ -3951,6 +4218,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "TCLinux", f"Не удалось создать:\n{a.uri(path)}\n\n{e.strerror or e}")
             return
         first = posixpath.relpath(path, a.path).split("/")[0]
+        self.into_fold(a.fs, a.path, [first])
         self.other().reload()
         self.active.load(self.active.path, select=first)
 
@@ -3995,7 +4263,10 @@ class MainWindow(QMainWindow):
             return
         if not self.files_only("Удаление"):
             return
-        src = self.active.selected_paths()
+        groups = self.active.selected_folds()
+        src = self.active.selected_paths(inside=False)   # файлы внутри групп F8 на группе не удаляет
+        if groups and not self._unfold_groups(self.active, groups):
+            return
         if not src:
             return
         fs = self.active.fs
@@ -4012,7 +4283,9 @@ class MainWindow(QMainWindow):
             return
 
         if not use_trash:
-            self.after_op(self.bg("Удаление", lambda ui: fileops.Remover(ui, fs).run(src)))
+            errors = self.bg("Удаление", lambda ui: fileops.Remover(ui, fs).run(src))
+            self.folds_gone(fs, src)
+            self.after_op(errors)
             return
         failed = self.bg("Удаление в корзину", lambda ui: fileops.trash(src))
         errors = []
@@ -4024,6 +4297,7 @@ class MainWindow(QMainWindow):
             ) == QMessageBox.Yes:
                 left = [p for p, _ in failed]
                 errors = self.bg("Удаление", lambda ui: fileops.Remover(ui, fs).run(left))
+        self.folds_gone(fs, src)
         self.after_op(errors)
 
     def stub(self, key):

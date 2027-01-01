@@ -77,7 +77,7 @@ try:
     assert names() == before
     # меню «Выделение» включено
     m = [a.menu() for a in w.menuBar().actions() if a.text() == "&Выделение"][0]
-    assert m.isEnabled() and len([a for a in m.actions() if a.text()]) == 5
+    assert m.isEnabled() and len([a for a in m.actions() if a.text()]) == 6
     print("marks ok")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
