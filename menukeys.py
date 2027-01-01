@@ -86,6 +86,8 @@ class LayoutMnemonics(QObject):
     def _alt_letter(self, obj, ev):
         if not hasattr(obj, "window"):
             return False
+        if getattr(obj, "raw_keys", False):
+            return False                  # консоль: Alt+буква — программе в ней (Alt+. в bash, Alt+F в mc)
         win = obj.window()
         if isinstance(obj, QMenu) or not isinstance(win, QMainWindow) or win.menuWidget() is None:
             return False

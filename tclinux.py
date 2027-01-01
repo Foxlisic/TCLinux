@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 
 import fileops
+from console import Console
 from msgbar import MessageBar
 from version import APP_NAME, __version__
 from bg import run_bg
@@ -51,7 +52,7 @@ from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh
 from settings_dialog import SettingsDialog
 from viewer import ViewerWindow
 
-from PySide6.QtCore import QEvent, QMimeData, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QMimeData, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence,
                            QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (
@@ -1379,7 +1380,9 @@ class MainWindow(QMainWindow):
                 self.plugins.request_status(p)
 
         # кнопки F3..F8
-        fkeys = QHBoxLayout()
+        self.fkeys = QWidget()
+        fkeys = QHBoxLayout(self.fkeys)
+        fkeys.setContentsMargins(0, 0, 0, 0)
         fkeys.setSpacing(2)
         for key, title, fn in [
             ("F3", "Просмотр", self.op_view),
@@ -1417,8 +1420,11 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(central)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
-        lay.addWidget(split, 1)
-        lay.addLayout(fkeys)
+        self.stack = QStackedWidget()           # панели или (Ctrl+O) консоль вместо них
+        self.stack.addWidget(split)
+        self.console = None
+        lay.addWidget(self.stack, 1)
+        lay.addWidget(self.fkeys)
         self.setCentralWidget(central)
 
 
@@ -1472,6 +1478,7 @@ class MainWindow(QMainWindow):
         add(m, "Сн&ять всё\tCtrl+Num −", lambda: self.active.mark_all(False))
         add(m, "&Инвертировать (файлы)\tNum *", lambda: self.active.invert_marks())
         m = mb.addMenu("&Команды")
+        add(m, "&Консоль вместо панелей", self.toggle_console, "Ctrl+O", own=True)
         add(m, "&Терминал", self.op_terminal, "F2", own=True)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
         add(m, "&Поиск файлов…", self.op_search, "Ctrl+F7")
@@ -1650,6 +1657,8 @@ class MainWindow(QMainWindow):
         """Применить тему из настроек на лету: палитра, наши цвета, перекраска панелей и окон."""
         app = QApplication.instance()
         theme.apply(app, self.settings["theme"])
+        if self.console is not None:
+            self.console.retheme()
         for p in self.all_panels():
             p.set_active(p.is_active)           # курсор, фон, заголовок
             it = QTreeWidgetItemIterator(p.tree)
@@ -1738,9 +1747,12 @@ class MainWindow(QMainWindow):
         super().changeEvent(e)
 
     def closeEvent(self, e):
-        if not self.finish_remote_edits():
+        if not self.finish_console() or not self.finish_remote_edits():
             e.ignore()
             return
+        if self.console is not None:
+            self.console_timer.stop()
+            self.console.stop()
         for c in self.db_conns:
             dbfs = REGISTRY.find(f"db://{c.name}")
             if dbfs is not None:
@@ -1863,6 +1875,100 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "TCLinux", f"Не удалось открыть терминал:\n{getattr(e, 'strerror', None) or e}\n\n"
                                 "Укажи терминал в Конфигурация → Настройки.")
+
+    # ---------- Ctrl+O: консоль ----------
+    def console_shown(self):
+        return self.console is not None and self.stack.currentWidget() is self.console
+
+    def toggle_console(self):
+        self.hide_console() if self.console_shown() else self.show_console()
+
+    def console_font(self):
+        f = self.panel_font()
+        if self.settings["console_font_size"]:
+            f.setPointSize(self.settings["console_font_size"])
+        return f
+
+    def show_console(self):
+        a = self.active
+        here = a.path if a.fs.local and scheme(a.fs) != "list" else None
+        if self.console is None:
+            self.console = Console(self.console_font(), self.settings["console_lines"], self)
+            self.console.leave.connect(self.hide_console)
+            self.console.closed.connect(self._console_closed)
+            self.console.zoomed.connect(self._console_zoomed)
+            self.stack.addWidget(self.console)
+            self.console_timer = QTimer(self, interval=500)
+            self.console_timer.timeout.connect(self._console_poll)
+        c = self.console
+        self.fkeys.hide()                       # F3…F8 здесь уходят программе в консоли
+        self.stack.setCurrentWidget(c)
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)   # размер уже известен — оболочка стартует с ним
+        if c.shell is None:
+            c.lines = self.settings["console_lines"]
+            try:
+                c.start(here or os.path.expanduser("~"))
+            except OSError as e:
+                self.hide_console()
+                QMessageBox.warning(self, "TCLinux", f"Не удалось запустить оболочку:\n{e.strerror or e}")
+                return
+            self._console_was, self._console_name = False, ""
+            self.console_timer.start()
+        elif here and c.shell.cwd() != here and not c.change_dir(here):
+            why = f"выполняется «{c.shell.running()}»" if c.shell.busy() else "в строке недописанная команда"
+            self.statusBar().showMessage(f"Консоль осталась в {c.shell.cwd()}: {why}", 6000)
+            here = None
+        if here is None and not a.fs.local:
+            self.statusBar().showMessage("Консоль — на этом компьютере; на сервере откроет терминал F2", 6000)
+        self._console_dir = here or c.shell.cwd()
+        c.setFocus()
+
+    def hide_console(self):
+        """К панелям. Оболочка живёт дальше; перешли в ней в другой каталог — активная панель следом."""
+        if self.console is None or not self.console_shown():
+            return
+        self.stack.setCurrentWidget(self.split)
+        self.fkeys.show()
+        a, sh = self.active, self.console.shell
+        cwd = sh.cwd() if sh is not None else ""
+        if cwd and os.path.realpath(cwd) != os.path.realpath(self._console_dir or "") and a.fs.local \
+                and scheme(a.fs) not in ("list", "db"):
+            a.load(cwd)
+        self.sizer.forget()                     # команда могла что угодно создать и удалить
+        self.refresh()
+        self.active.tree.setFocus()
+
+    def _console_closed(self):
+        """Оболочка завершилась (exit, Ctrl+D) — назад к панелям; следующий Ctrl+O запустит новую."""
+        self.console_timer.stop()
+        self.hide_console()
+
+    def _console_zoomed(self, size):
+        self.settings["console_font_size"] = size
+        self.save_settings()
+
+    def _console_poll(self):
+        """Команда доработала, пока консоль спрятана, — сказать об этом."""
+        sh = self.console.shell
+        if sh is None:
+            return
+        busy = sh.busy()
+        if busy:
+            self._console_name = sh.running() or self._console_name
+        elif self._console_was:
+            self.console.dirty = False
+            if not self.console_shown():
+                self.refresh()
+                self.statusBar().showMessage(f"Консоль: «{self._console_name}» завершилась — Ctrl+O", 15000)
+        self._console_was = busy
+
+    def finish_console(self) -> bool:
+        """При выходе: в консоли что-то выполняется — спросить. False — остаёмся."""
+        sh = self.console.shell if self.console is not None else None
+        if sh is not None and sh.busy() and QMessageBox.question(
+                self, "Консоль", f"В консоли выполняется «{sh.running()}». Прервать и выйти?") != QMessageBox.Yes:
+            return False
+        return True
 
     # ---------- F3 ----------
     def op_view(self):

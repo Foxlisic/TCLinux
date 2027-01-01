@@ -19,6 +19,8 @@ DEFAULTS = {
     "editor": "",                    # пусто — автоопределение
     "editor_terminal": False,        # для vim/nano/micro — запускать в терминале
     "terminal": "",                  # F2; пусто — автоопределение
+    "console_lines": 10000,          # Ctrl+O: сколько строк вывода помнить
+    "console_font_size": 0,          # 0 — как в панелях
     "panel_font": "DejaVu Sans Mono",
     "panel_font_size": 10,
     "viewer_font": "",               # пусто — системный моноширинный

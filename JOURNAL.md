@@ -69,3 +69,10 @@
 
 ## 2027-01-01: сообщения на панели инструментов (версия 1.28.1)
 - `msgbar.py` — `MessageBar` с методами `QStatusBar`; `MainWindow.statusBar()` переопределён, поэтому места вызова не менялись. Кнопки плагинов вставляются перед `toolbar_end`. Тест: `tests/test_msgbar.py`.
+
+## 2027-01-01: консоль Ctrl+O (версия 1.29.0)
+- `vt.py` — эмулятор без Qt; `console.py` — `Shell` (pty, `/proc/<pid>/cwd`, `tcgetpgrp`) и виджет `Console`. pyte не подошёл: падает на vim, нет второго экрана, медленный.
+- Сверено с tmux: 500 случайных экранов (отличия — край строки и `?1049l` без пары, там следуем xterm) и записи vim, less, git, top, bash, python — совпали все 29 снимков. Сценарии сверки в проект не входят.
+- `tclinux.py`: `toggle_console`, `show_console`, `hide_console`; `stack` вместо `split` в окне. `menukeys`: виджет с `raw_keys` получает Alt+буква сам.
+- Дальше: консоль в одной панели, ssh для панели на сервере, `F9` (Make) в консоли.
+- Тесты: `test_vt.py`, `test_console.py`.

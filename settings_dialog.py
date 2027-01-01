@@ -53,9 +53,21 @@ class SettingsDialog(QDialog):
         self.terminal = QLineEdit(settings.get("terminal", ""))
         t = find_terminal()
         self.terminal.setPlaceholderText(f"авто: {t[0]}" if t else "авто: не найден — впиши, например, konsole")
-        g0 = QGroupBox("Терминал (F2)")
+        g0 = QGroupBox("Терминал (F2) и консоль")
         l0 = QVBoxLayout(g0)
         l0.addWidget(self.terminal)
+
+        self.lines = QSpinBox()
+        self.lines.setRange(100, 200_000)
+        self.lines.setSingleStep(1000)
+        self.lines.setValue(settings.get("console_lines", 10000))
+        self.lines.setSuffix(" строк")
+        self.lines.setToolTip("Более старый вывод забывается. Действует со следующего запуска консоли")
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel("Консоль (Ctrl+O) помнит последние"))
+        crow.addWidget(self.lines)
+        crow.addStretch(1)
+        l0.addLayout(crow)
 
         # --- шрифты ---
         prow, self.pfont, self.psize = font_row(settings["panel_font"], settings["panel_font_size"], False)
@@ -113,6 +125,7 @@ class SettingsDialog(QDialog):
             "editor": self.editor.text().strip(),
             "editor_terminal": self.term.isChecked(),
             "terminal": self.terminal.text().strip(),
+            "console_lines": self.lines.value(),
             "panel_font": self.pfont.currentFont().family(),
             "panel_font_size": self.psize.value(),
             "viewer_font": self.vfont.currentFont().family(),
