@@ -1,5 +1,5 @@
 """Упаковка в окне: Alt+F5 / Ctrl+F5 (новый архив и дописать), F5 и Ctrl+V в открытый архив (панель
-переоткрывается и видит новое), F8 — удалить из архива, F6 в архив — нельзя, вложенный и .gz — только чтение."""
+переоткрывается и видит новое), F8 — удалить из архива, вложенный и .gz — только чтение."""
 import gzip, os, shutil, sys, tarfile, tempfile, threading, zipfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -111,10 +111,6 @@ try:
     assert sorted(e.name for e in R.fs.listdir("/sub")) == ["b.txt", "c.txt"]
     with zipfile.ZipFile(arc) as z:
         assert z.read("sub/b.txt") == b"B"
-    # F6 в архив — нельзя
-    warned.clear()
-    w.op_transfer(move=True, target=R.uri() + "/")
-    assert warned and "только копированием" in warned[-1] and os.path.exists(os.path.join(left, "b.txt"))
     # Ctrl+V в архив
     select(L, "a.txt")
     w.clip_put(L, cut=True)
@@ -171,8 +167,6 @@ try:
     m = w.build_context_menu(R, None)
     assert [a.isEnabled() for a in m.actions() if "каталог" in a.text()] == [True]
     m.deleteLater()
-    w.op_transfer(move=True)                                             # F6 наружу — по-прежнему нельзя
-    assert "не поддерживается" in w.statusBar().currentMessage()
     w.op_delete()
     R.load("/", fs=R.fs, select="sub")
     reply[0] = "sub2"

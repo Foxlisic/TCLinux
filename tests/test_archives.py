@@ -218,8 +218,8 @@ try:
     assert REGISTRY.find(pnl.fs.prefix) is pnl.fs
     enter("src")
     assert pnl.path == "/src"
-    # запреты: F6, Ctrl+M — ничего не меняют (остальное в zip/tar можно — см. test_pack.py, test_arcedit.py)
-    for op in (lambda: w.op_transfer(move=True), w.op_multirename):
+    # запрет: Ctrl+M — ничего не меняет (остальное в zip/tar можно — см. test_pack.py, test_arcedit.py)
+    for op in (w.op_multirename,):
         w.statusBar().clearMessage()
         op()
         assert "внутри архива не поддерживается" in w.statusBar().currentMessage()

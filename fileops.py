@@ -97,6 +97,54 @@ def resolve_targets(sources, target, cwd, cwd_fs: FS = LOCAL):
     return resolve(sources, target, cwd, cwd_fs)[1]
 
 
+class RemoveLater:
+    """Источник для перемещения, из которого нельзя удалять по одному (архив): remove/rmdir только
+    запоминаются в `gone` — то, что Transfer успешно перенёс; удалить это разом — забота вызывающего."""
+
+    def __init__(self, fs: FS):
+        self._fs, self.gone = fs, set()
+
+    def __getattr__(self, name):
+        return getattr(self._fs, name)
+
+    def remove(self, path):
+        self.gone.add(posixpath.normpath(path))
+
+    def rmdir(self, path):
+        if any(posixpath.normpath(e.path) not in self.gone for e in self._fs.listdir(path)):
+            raise OSError(errno.ENOTEMPTY, "каталог не пуст", path)
+        self.gone.add(posixpath.normpath(path))
+
+
+def remove_packed(ui, packer) -> list[str]:
+    """Перемещение в архив: убрать исходники, которые уже записаны в него (packer — arcwrite.Packer).
+    Пропущенное и не прочитанное остаётся; изменившееся за время упаковки — тоже."""
+    errors, done = [], 0
+    ui.begin("Удаление исходных файлов", len(packer.packed))
+    try:
+        for it in packer.packed:
+            ui.progress(it.path, done, len(packer.packed))
+            done += 1
+            try:
+                now = it.fs.lstat(it.path)
+                if (now.size, now.mtime, now.mode) != (it.entry.size, it.entry.mtime, it.entry.mode):
+                    errors.append(f"{it.fs.uri(it.path)}: изменился во время упаковки — исходный файл оставлен")
+                else:
+                    it.fs.remove(it.path)
+            except OSError as e:
+                errors.append(f"{it.fs.uri(it.path)}: {e.strerror or e}")
+        for it in sorted(packer.folders, key=lambda it: it.path.count("/"), reverse=True):
+            try:
+                it.fs.rmdir(it.path)
+            except OSError:
+                pass                        # не пусто — там осталось пропущенное
+    except Cancelled:
+        errors.append("Операция прервана — часть исходных файлов осталась и на месте, и в архиве")
+    finally:
+        ui.end()
+    return errors
+
+
 class Transfer:
     """Копирование (move=False) или перемещение (move=True) из src_fs в dst_fs."""
 

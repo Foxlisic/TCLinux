@@ -46,3 +46,8 @@
 ## 2027-01-01: Shift+F4 внутри архива (версия 1.25.0)
 - `arcwrite.py`: `FileMaker` (наследник `DirMaker`) кладёт пустой файл; `tclinux.py`: ветка в `op_new_file`, дальше — обычный `open_remote` со слежением. `change_archive()` возвращает успех.
 - Ctrl+M в архиве не делаем: пользователю не нужно.
+
+## 2027-01-01: F6 с архивами (версия 1.26.0)
+- Из архива: `fileops.RemoveLater` подставляется в `Transfer` вместо `ArchiveFS` и запоминает, что перенесено; затем `Deleter(exact=True)`. В архив: `Packer.packed` → `fileops.remove_packed()` после `saved`. Внутри архива: `Renamer` со списком пар.
+- `exact` нужен, чтобы вместе с папкой не удалить ссылки и спецфайлы, которых панель не показывает и `Transfer` не копирует.
+- Тест: `tests/test_arcmove.py`.

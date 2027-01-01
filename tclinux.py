@@ -2371,18 +2371,39 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def archive_writable(fs):
-        """Эту панель-архив можно менять: F4, Shift+F4, F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
+        """Эту панель-архив можно менять: F4, Shift+F4, F5/F6 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
         return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
                 and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
 
-    def pack_into(self, src_fs, sources, arc_fs, arc_path, base=""):
-        """Упаковать sources (из src_fs) в архив arc_fs:arc_path (каталог base внутри).
+    def pack_into(self, src_fs, sources, arc_fs, arc_path, base="", move=False):
+        """Упаковать sources (из src_fs) в архив arc_fs:arc_path (каталог base внутри). move — и убрать
+        исходные, но только когда новый архив уже на своём месте.
         Архив на сервере — скачиваем, собираем рядом, заливаем атомарно. -> список ошибок."""
         if scheme(arc_fs) == "db" or isinstance(arc_fs, ArchiveFS):
             return ["Архив должен лежать на диске или на сервере (не внутри другого архива)."]
         srcs = [(src_fs if scheme(src_fs) != "list" else LOCAL, p) for p in sources]
-        return self.rewrite_archive(arc_fs, arc_path, "Упаковка",
-                                    lambda ui, local, label: arcwrite.Packer(ui, local, srcs, base, label))
+        jobs = []
+
+        def make(ui, local, label):
+            jobs.append(arcwrite.Packer(ui, local, srcs, base, label))
+            return jobs[-1]
+        errors = self.rewrite_archive(arc_fs, arc_path, "Упаковка", make)
+        if move and jobs and jobs[-1].saved:
+            if isinstance(src_fs, ArchiveFS):
+                job = jobs[-1]
+                errors += self.drop_moved(src_fs, {it.path for it in job.packed} | self._emptied_folders(job))
+            else:
+                errors += self.bg("Удаление исходных файлов", lambda ui: fileops.remove_packed(ui, jobs[-1]))
+        return errors
+
+    @staticmethod
+    def _emptied_folders(job):
+        """Каталоги источника, из которых в архив ушло всё видимое."""
+        gone = {it.path for it in job.packed}
+        for it in sorted(job.folders, key=lambda it: it.path.count("/"), reverse=True):
+            if all(e.path in gone for e in it.fs.listdir(it.path)):
+                gone.add(it.path)
+        return gone
 
     def rewrite_archive(self, arc_fs, arc_path, title, make):
         """Переписать архив: make(ui, локальный путь, подпись) -> Packer или наследник. -> список ошибок."""
@@ -2390,7 +2411,10 @@ class MainWindow(QMainWindow):
 
         def work(ui):
             if arc_fs.local:
-                return make(ui, arc_path, label).run()
+                packer = make(ui, arc_path, label)
+                errs = packer.run()
+                packer.saved = packer.written
+                return errs
             # своё имя: не путать с копией, через которую архив открыт в панели
             t = self.temp_path(arc_fs, arc_path)
             local = os.path.join(os.path.dirname(t), "pack-" + os.path.basename(t))   # суффикс — формат
@@ -2405,6 +2429,7 @@ class MainWindow(QMainWindow):
                 errs = packer.run()
                 if packer.written:
                     fileops.upload_replace(ui, local, arc_fs, arc_path, mode)
+                    packer.saved = True
                 return errs
             finally:
                 try:
@@ -3300,7 +3325,11 @@ class MainWindow(QMainWindow):
         if scheme(self.active.fs) == "db" and not move:
             self.op_db_export()                # F5 из панели базы — выгрузка таблиц в CSV
             return
-        if not self.files_only("Перемещение" if move else "Копирование", write=move):
+        out_of_arc = move and self.in_archive()
+        if out_of_arc:
+            if not self.archive_target(self.active.fs, self.active.path):
+                return
+        elif not self.files_only("Перемещение" if move else "Копирование", write=move):
             return
         src = self.active.selected_paths()
         if not src:
@@ -3322,19 +3351,22 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "TCLinux", "Копировать файлы в базу данных нельзя.")
             return
         if isinstance(dst_fs, ArchiveFS):
-            if move:
-                QMessageBox.warning(self, "TCLinux", "В архив — только копированием (F5): перемещение удалило бы "
-                                    "исходные файлы, а архив — не то место, где их стоит держать единственной копией.")
+            if move and dst_fs is a.fs:            # внутри одного архива — просто другие имена
+                self.change_archive((a.fs.outer_fs, a.fs.outer_path), "Перемещение в архиве", pairs[0][1],
+                                    lambda ui, local, label: arcwrite.Renamer(ui, local, pairs, None, label))
                 return
             if any(posixpath.basename(s.rstrip("/")) != posixpath.basename(d) for s, d in pairs):
                 QMessageBox.warning(self, "TCLinux", "В архив — только в каталог, без переименования.")
                 return
             t = self.archive_target(dst_fs, posixpath.dirname(pairs[0][1]))
             if t:
-                self.after_op(self.pack_into(a.fs, [s for s, _ in pairs], *t))
+                self.after_op(self.pack_into(a.fs, [s for s, _ in pairs], *t, move=move))
             return
         if getattr(dst_fs, "readonly", False):
             QMessageBox.warning(self, "TCLinux", "Только для чтения — класть сюда файлы нельзя.")
+            return
+        if out_of_arc:
+            self.move_out(a.fs, dst_fs, pairs)
             return
         errors = self.bg("Перемещение" if move else "Копирование",
                          lambda ui: fileops.Transfer(ui, move, a.fs, dst_fs).run(pairs))
@@ -3342,6 +3374,22 @@ class MainWindow(QMainWindow):
         if len(pairs) == 1 and dst_fs is a.fs and posixpath.dirname(pairs[0][1]) == a.path:
             # переименовали на месте — курсор на новое имя
             self.active.load(self.active.path, select=os.path.basename(pairs[0][1]))
+
+    def move_out(self, afs, dst_fs, pairs):
+        """F6 из архива: скопировать наружу, затем разом убрать из архива то, что скопировалось."""
+        if dst_fs.same(afs.outer_fs) and any(posixpath.normpath(d) == afs.outer_path for _, d in pairs):
+            QMessageBox.warning(self, "TCLinux", "Файл из архива заменил бы сам этот архив — выбери другое имя.")
+            return
+        src = fileops.RemoveLater(afs)
+        errors = self.bg("Перемещение", lambda ui: fileops.Transfer(ui, True, src, dst_fs).run(pairs))
+        self.after_op(errors + self.drop_moved(afs, src.gone))
+
+    def drop_moved(self, afs, paths):
+        """Убрать из архива перемещённое. Не вышло — файлы останутся и там, и там: ничего не потеряно."""
+        if not paths:
+            return []
+        return self.rewrite_archive(afs.outer_fs, afs.outer_path, "Удаление из архива",
+                                    lambda ui, local, label: arcwrite.Deleter(ui, local, paths, label, exact=True))
 
     def op_rename(self):
         in_arc = self.in_archive()

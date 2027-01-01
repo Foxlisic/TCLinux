@@ -97,6 +97,8 @@ class Packer:
         self.done = self.total = 0
         self.added = 0
         self.written = False                         # True — архив подменён новым
+        self.saved = False                           # True — и он уже на своём месте (в т.ч. на сервере)
+        self.packed, self.folders = [], []           # для перемещения: что записано, какие каталоги обошли
 
     # ---------- план ----------
     def _plan(self):
@@ -197,6 +199,7 @@ class Packer:
     def _changes(self):
         """Что меняем: (старые элементы, что добавить, какие старые имена выкинуть) или None — нечего."""
         items = self._plan()
+        self.folders = [it for it in items if it.entry.is_dir and not it.entry.is_link]
         if self.target_inside(items):
             raise fileops.OpError("Нельзя упаковать архив сам в себя.")
         old = self._old_members()
@@ -342,6 +345,7 @@ class Packer:
                         continue
                     zi.external_attr = (st.S_IFLNK | 0o777) << 16
                     out.writestr(zi, target.encode("utf-8", "surrogateescape"))
+                    self.packed.append(it)
                 elif e.is_dir:
                     zi.external_attr = ((st.S_IFDIR | st.S_IMODE(e.mode or 0o755)) << 16) | 0x10
                     out.writestr(zi, b"")
@@ -356,6 +360,7 @@ class Packer:
                     if got != e.size:
                         raise OSError(errno.EIO, f"«{it.name}» изменился во время упаковки "
                                                  f"({e.size} → {got} байт)")
+                    self.packed.append(it)
                 else:
                     self.errors.append(f"{it.fs.uri(it.path)}: не файл и не каталог (устройство, сокет) — пропущен")
 
@@ -404,6 +409,7 @@ class Packer:
                         continue
                     ti.type, ti.mode = tarfile.SYMTYPE, 0o777
                     out.addfile(ti)
+                    self.packed.append(it)
                 elif e.is_dir:
                     ti.type, ti.mode = tarfile.DIRTYPE, st.S_IMODE(e.mode or 0o755)
                     out.addfile(ti)
@@ -415,6 +421,7 @@ class Packer:
                     with src:
                         # tarfile сам проверит: короче заявленного — ошибка (вся операция отменится)
                         out.addfile(ti, _Counting(src, self, it.name))
+                    self.packed.append(it)
                 else:
                     self.errors.append(f"{it.fs.uri(it.path)}: не файл и не каталог (устройство, сокет) — пропущен")
 
@@ -448,9 +455,11 @@ class Deleter(Packer):
     (иначе «всплыла» бы старая версия). Элементы с опасными именами («..») не затрагиваются."""
     TITLE = "Удаление из архива"
 
-    def __init__(self, ui, target: str, paths, label: str = ""):
+    def __init__(self, ui, target: str, paths, label: str = "", exact: bool = False):
+        """exact — для перемещения: удалить только перечисленное. Каталог, где есть что-то ещё (ссылки,
+        спецфайлы: в панели их не видно и наружу они не скопировались), остаётся вместе с этим."""
         super().__init__(ui, target, [], "", label)
-        self.paths = list(paths)
+        self.paths, self.exact = list(paths), exact
 
     def _dropped(self, name, is_dir, drop):
         return clean_name(name) in drop
@@ -459,6 +468,8 @@ class Deleter(Packer):
         old = self._old_members()
         drop, parents = set(), set()
         for path in self.paths:
+            if self.exact:
+                break
             name = clean_name(path)                  # корень ("/") — None: «удалить всё» так не бывает
             hit = {n for n in old if n == name or n.startswith(name + "/")} if name else set()
             if not hit:
@@ -466,6 +477,16 @@ class Deleter(Packer):
                 continue
             drop |= hit
             parents.add(posixpath.dirname(name))
+        if self.exact:
+            names = {clean_name(p) for p in self.paths} - {None}
+            drop = {n for n in names if n in old and not old[n][0]}
+            for d in sorted(names - drop, key=len, reverse=True):       # изнутри наружу
+                if any(n.startswith(d + "/") and n not in drop for n in old):
+                    self.errors.append(f"{self.label} → {d}: в архиве остались ссылки или спецфайлы "
+                                       "(в панели не видны)")
+                elif d in old:
+                    drop.add(d)
+            parents = {posixpath.dirname(n) for n in names} - names
         if not drop:
             return None
         return old, self._emptied(parents, [n for n in old if n not in drop]), drop
@@ -481,31 +502,39 @@ def _inner_name(path):
 
 class Renamer(Packer):
     """Переименовать (или переместить внутри архива) src -> dst; каталог — со всем содержимым,
-    в том числе с тем, чего в панели не видно. Занятое имя — ошибка, не замена."""
+    в том числе с тем, чего в панели не видно. Занятое имя — ошибка, не замена.
+    Несколько сразу — src: список пар (откуда, куда), dst не нужен."""
     TITLE = "Переименование в архиве"
 
-    def __init__(self, ui, target: str, src: str, dst: str, label: str = ""):
+    def __init__(self, ui, target: str, src, dst: str | None = None, label: str = ""):
         super().__init__(ui, target, [], "", label)
-        self.src, self.dst = src.strip("/"), dst
+        self.pairs = [(src, dst)] if dst is not None else list(src)
+        self.moves = {}
 
     def _new_name(self, name):
         n = clean_name(name)
-        if n is None or not (n == self.src or n.startswith(self.src + "/")):
-            return name
-        slash = "/" if name.endswith("/") else ""        # так zip отмечает каталоги
-        return self.dst + n[len(self.src):] + slash
+        parts = n.split("/") if n else []
+        for i in range(1, len(parts) + 1):
+            src = "/".join(parts[:i])
+            if src in self.moves:
+                slash = "/" if name.endswith("/") else ""    # так zip отмечает каталоги
+                return self.moves[src] + n[len(src):] + slash
+        return name
 
     def _changes(self):
-        self.dst = _inner_name(self.dst)
+        pairs = [(src.strip("/"), _inner_name(dst)) for src, dst in self.pairs]
         old = self._old_members()
-        hit = {n for n in old if n == self.src or n.startswith(self.src + "/")} if self.src else set()
-        if not hit:
-            raise fileops.OpError(f"{self.label} → {self.src or '/'}: в архиве этого уже нет")
-        if self.dst.startswith(self.src + "/"):
-            raise fileops.OpError("Нельзя переместить каталог внутрь самого себя.")
-        self._check_free(self.dst, old)
+        for src, dst in pairs:
+            if not src or not any(n == src or n.startswith(src + "/") for n in old):
+                raise fileops.OpError(f"{self.label} → {src or '/'}: в архиве этого уже нет")
+            if dst.startswith(src + "/"):
+                raise fileops.OpError("Нельзя переместить каталог внутрь самого себя.")
+            self._check_free(dst, old)
+        if len({dst for _, dst in pairs}) != len(pairs):
+            raise fileops.OpError("Два элемента получили бы одно имя — ничего не меняю.")
+        self.moves = dict(pairs)
         left = [self._new_name(n) for n in old]
-        return old, self._emptied({posixpath.dirname(self.src)}, left), set()
+        return old, self._emptied({posixpath.dirname(src) for src, _ in pairs}, left), set()
 
 
 class DirMaker(Packer):
