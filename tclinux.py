@@ -8,7 +8,7 @@ markdown и подсветкой кода; базы данных MySQL/PostgreSQ
 """
 import os
 import re
-import shlex
+import secrets
 import shutil
 import stat
 import subprocess
@@ -807,6 +807,9 @@ class FilePanel(QFrame):
                 return True
             k = ev.key()
             ctrl = bool(ev.modifiers() & Qt.ControlModifier)
+            if k in (Qt.Key_Left, Qt.Key_Right) and ev.modifiers() & ~Qt.KeypadModifier == Qt.ControlModifier:
+                self.side.step(1 if k == Qt.Key_Right else -1)   # Ctrl+←/→ — по вкладкам
+                return True
             if k == Qt.Key_Tab and ctrl:         # следующая вкладка
                 self.side.step(1)
                 return True
@@ -1099,11 +1102,12 @@ class DbPanel(FilePanel):
 class ConsolePanel(FilePanel):
     """Вкладка-консоль: «каталог», в котором вместо списка файлов — оболочка. Снаружи это обычная локальная
     панель: path — текущий каталог оболочки (F5 из соседней панели копирует туда), load() — cd, фокус списка
-    уходит консоли. Сам список пуст, поэтому F8, F5 и прочее здесь ничего не трогают."""
+    уходит консоли. Сам список пуст, поэтому F8, F5 и прочее здесь ничего не трогают.
+    fs — SFTP-сервер: оболочка там же, через ssh; каталог она сообщает сама (console.RemoteShell)."""
 
     def __init__(self, path, font, icons, show_hidden=False, fs=LOCAL, parent=None):
         self.console = None
-        super().__init__(path, font, icons, show_hidden, LOCAL, parent)
+        super().__init__(path, font, icons, show_hidden, fs, parent)
         self.tree.hide()
         self.main = None
 
@@ -1112,6 +1116,8 @@ class ConsolePanel(FilePanel):
         self.main = main
         c = self.console = Console(main.console_font(), main.settings["console_lines"], self)
         c.tabbed = True
+        c.boot = self._boot
+        c.alone = lambda: self.side.bar.count() < 2
         self.layout().insertWidget(1, c, 1)
         self.tree.setFocusProxy(c)
         c.installEventFilter(self)                      # фокус и щелчок делают панель активной
@@ -1134,8 +1140,17 @@ class ConsolePanel(FilePanel):
         c = self.console
         if c is None or c.shell is not None or not self.isVisible():
             return
+        if not c.ended:
+            self._boot()
+
+    def _boot(self):
+        c, home = self.console, os.path.expanduser("~")
         try:
-            c.start(self.path if os.path.isdir(self.path) else os.path.expanduser("~"))
+            if self.fs is LOCAL:
+                c.start(self.path if os.path.isdir(self.path) else home)
+            else:
+                token = secrets.token_hex(8)
+                c.start(home, ssh_shell_command(self.fs.alias, self.path, token), token)
         except OSError as e:
             self.status.setText(f"Не удалось запустить оболочку: {e.strerror or e}")
             return
@@ -1143,15 +1158,16 @@ class ConsolePanel(FilePanel):
 
     # ---------- как обычная панель ----------
     def load(self, path, select=None, row=0, keep_marks=False, fs=None, marks=None):
-        fs, path = fs or LOCAL, posixpath.normpath(path)
+        fs, path = fs or self.fs, posixpath.normpath(path)
         if self.console is None:                        # ещё создаёмся
             self.path = path
             self.header.show_path()
             return
-        if fs is not LOCAL:                             # сервер, архив, база — рядом обычной вкладкой
+        if fs is not self.fs:                           # другое место — рядом обычной вкладкой
             self.side.add_tab(path, "", index=self.side.index_of(self) + 1, fs=fs)
             return
-        if os.path.realpath(path) == os.path.realpath(self.path) or not os.path.isdir(path):
+        same = path == self.path or fs is LOCAL and os.path.realpath(path) == os.path.realpath(self.path)
+        if same or not fs.isdir(path):
             return
         if self.console.shell is None:
             self._moved(path)
@@ -1169,7 +1185,8 @@ class ConsolePanel(FilePanel):
         c = self.console
         sh = c.shell if c is not None else None
         name = sh.running() if sh is not None else ""
-        self.status.setText(f"выполняется: {name}" if name else "консоль")
+        where = "" if self.fs is LOCAL else f" на {self.fs.alias}"
+        self.status.setText(f"выполняется: {name}" if name else "консоль" + where)
 
     def _update_header(self):
         bg, fg = ("#000000", "#FFFFFF") if self.is_active else ("#5A5A5A", "#DDDDDD")
@@ -1196,13 +1213,13 @@ class ConsolePanel(FilePanel):
 
     def _done(self, name):
         self.update_status()
-        self.main.console_done(name, self.console, self.isVisible())
+        self.main.console_done(name, self.console, self.isVisible(), self.fs)
 
     def _exited(self):
         """exit или Ctrl+D — вкладка закрывается; единственная — превращается в свой каталог."""
         side = self.side
         if side.bar.count() == 1:
-            side.add_tab(self.path, "", fs=LOCAL)
+            side.add_tab(self.path, "", fs=self.fs)
         side.close_tab(side.index_of(self), ask=False)
 
     def _command(self, what):
@@ -1212,8 +1229,8 @@ class ConsolePanel(FilePanel):
             self.side.step(1 if what == "next" else -1)
         elif what == "close":
             m.op_close_tab()
-        elif what == "new":
-            m.op_console_tab()
+        elif what == "again":
+            self._boot()
         elif what in ("left", "right"):
             m.focus_side(m.lside if what == "left" else m.rside)
         elif what == "plugin":                          # F9: каталог — тот, где оболочка сейчас
@@ -1226,7 +1243,7 @@ _console_icon = None
 
 
 def console_icon():
-    """«>_» — белым: вкладка чёрная."""
+    """«>» — белым: вкладка чёрная."""
     global _console_icon
     if _console_icon is None:
         pm = QPixmap(64, 64)
@@ -1234,8 +1251,7 @@ def console_icon():
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(QColor("#FFFFFF"), 7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline([QPoint(10, 14), QPoint(28, 32), QPoint(10, 50)])
-        p.drawLine(34, 50, 56, 50)
+        p.drawPolyline([QPoint(22, 12), QPoint(44, 32), QPoint(22, 52)])
         p.end()
         _console_icon = QIcon(pm)
     return _console_icon
@@ -1340,8 +1356,9 @@ class PanelSide(QWidget):
         m = self.main
         if fs is None:
             got = m.resolve(location, quiet_fail=True)
+            console = console and got is not None       # сервер недоступен — дома обычная вкладка
             fs, location = got if got else (LOCAL, os.path.expanduser("~"))   # сервер недоступен — домой
-        cls = DbPanel if scheme(fs) == "db" else ConsolePanel if console and fs is LOCAL else FilePanel
+        cls = DbPanel if scheme(fs) == "db" else ConsolePanel if console and (fs is LOCAL or scheme(fs) == "sftp") else FilePanel
         p = cls(fs.existing_dir(location), m.panel_font(), m.icons, m.settings["show_hidden"], fs)
         p.tab_name, p.side = name, self
         if isinstance(p, ConsolePanel):
@@ -1594,7 +1611,7 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(central)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
-        self.stack = QStackedWidget()           # панели или (Ctrl+O) консоль вместо них
+        self.stack = QStackedWidget()           # панели или (Ctrl+Shift+O) консоль вместо них
         self.stack.addWidget(split)
         self.console = self.wide_side = None
         lay.addWidget(self.stack, 1)
@@ -1652,8 +1669,8 @@ class MainWindow(QMainWindow):
         add(m, "Сн&ять всё\tCtrl+Num −", lambda: self.active.mark_all(False))
         add(m, "&Инвертировать (файлы)\tNum *", lambda: self.active.invert_marks())
         m = mb.addMenu("&Команды")
-        add(m, "&Консоль вместо панелей", self.toggle_console, "Ctrl+O", own=True)
-        add(m, "Консоль во в&кладке", self.op_console_tab, "Ctrl+Shift+O", own=True)
+        add(m, "&Консоль в панели", self.op_console_tab, "Ctrl+O", own=True)
+        add(m, "Консоль на всё &окно", self.toggle_console, "Ctrl+Shift+O", own=True)
         add(m, "&Терминал", self.op_terminal, "F2", own=True)
         add(m, "Редактировать &путь", lambda: self.active.header.start_edit(), "Ctrl+L", own=True)
         add(m, "&Поиск файлов…", self.op_search, "Ctrl+F7")
@@ -2053,12 +2070,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "TCLinux", f"Не удалось открыть терминал:\n{getattr(e, 'strerror', None) or e}\n\n"
                                 "Укажи терминал в Конфигурация → Настройки.")
 
-    # ---------- консоль: Ctrl+O — вместо панелей, Ctrl+Shift+O — вкладкой ----------
+    # ---------- консоль: Ctrl+O — вкладкой, Ctrl+Shift+O — вместо панелей ----------
     def console_shown(self):
         return self.console is not None and self.stack.currentWidget() is self.console
 
     def toggle_console(self):
-        """Ctrl+O. В обычной панели — консоль вместо панелей и обратно; во вкладке-консоли — её на всё окно."""
+        """Ctrl+Shift+O. В обычной панели — консоль вместо панелей и обратно; во вкладке-консоли — её на всё окно."""
         if self.console_shown():
             self.hide_console()
         elif self.wide_side is not None:
@@ -2084,7 +2101,7 @@ class MainWindow(QMainWindow):
         return f
 
     def consoles(self):
-        """Все консоли: вкладки и та, что по Ctrl+O."""
+        """Все консоли: вкладки и та, что на всё окно."""
         return [p.console for p in self.all_panels() if isinstance(p, ConsolePanel)] + \
             ([self.console] if self.console is not None else [])
 
@@ -2099,12 +2116,12 @@ class MainWindow(QMainWindow):
             c.zoomed.connect(self.console_zoomed)
             c.done.connect(lambda name: self.console_done(name, c, self.console_shown()))
             c.refused.connect(lambda why: self.statusBar().showMessage(why, 8000))
-            c.command.connect(lambda what: self._follow_console() if what == "plugin" else None)
+            c.command.connect(lambda what: self._follow_console() if what == "plugin" else
+                              self.close_console() if what == "close" else None)
             self.stack.addWidget(c)
         return self.console
 
-    def show_console(self, sync=True):
-        """sync — привести консоль в каталог активной панели (run_in_console делает это сам)."""
+    def show_console(self):
         a = self.active
         here = self._local_dir(a)
         c = self._make_console()
@@ -2119,12 +2136,12 @@ class MainWindow(QMainWindow):
                 self.hide_console()
                 QMessageBox.warning(self, "TCLinux", f"Не удалось запустить оболочку:\n{e.strerror or e}")
                 return False
-        elif sync and here and c.shell.cwd() != here and not c.change_dir(here):
+        elif here and c.shell.cwd() != here and not c.change_dir(here):
             why = f"выполняется «{c.shell.running()}»" if c.shell.busy() else "в строке недописанная команда"
             self.statusBar().showMessage(f"Консоль осталась в {c.shell.cwd()}: {why}", 6000)
             here = None
-        if sync and here is None and not a.fs.local:
-            self.statusBar().showMessage("Консоль — на этом компьютере; на сервере откроет терминал F2", 6000)
+        if here is None and not a.fs.local:
+            self.statusBar().showMessage("Эта консоль — на этом компьютере; на сервере — Ctrl+O", 6000)
         self._console_dir = here or c.shell.cwd()
         c.setFocus()
         return True
@@ -2150,67 +2167,71 @@ class MainWindow(QMainWindow):
         self.refresh()
         self.active.tree.setFocus()
 
+    def close_console(self):
+        """Ctrl+W в консоли на всё окно: закрыть оболочку и вернуться к панелям."""
+        sh = self.console.shell
+        if sh is not None and sh.busy() and QMessageBox.question(
+                self, "Консоль", f"Выполняется «{sh.running()}». Прервать и закрыть консоль?") != QMessageBox.Yes:
+            return
+        self._follow_console()
+        self._console_dir = None
+        self.console.stop()
+        self.hide_console()
+
     def console_zoomed(self, size):
         self.settings["console_font_size"] = size
         self.save_settings()
 
-    def console_done(self, name, console, visible):
+    def console_done(self, name, console, visible, fs=LOCAL):
         """Команда в консоли закончилась: файлы могли измениться; консоль не видно — сказать."""
         self.sizer.forget()
         for side in (self.lside, self.rside):
             p = side.current()
-            if p.fs.local and not isinstance(p, ConsolePanel):
+            if p.fs is fs and not isinstance(p, ConsolePanel):
                 p.reload()
         if name and not visible:
             self.statusBar().showMessage(f"Консоль: «{name}» завершилась" +
-                                         (" — Ctrl+O" if console is self.console else ""), 15000)
+                                         (" — Ctrl+Shift+O" if console is self.console else ""), 15000)
 
     def op_console_tab(self):
-        """Ctrl+Shift+O: консоль вкладкой этой стороны, в каталоге активной панели. Свободная вкладка-консоль
-        рядом уже есть — переходим в неё; из самой консоли — всегда новая."""
+        """Ctrl+O: консоль вкладкой этой стороны, в каталоге активной панели; панель на сервере — там же, по ssh.
+        Свободная вкладка-консоль того же места рядом уже есть — переходим в неё; из самой консоли — новая."""
         if self.console_shown():
             self.hide_console()
         a, side = self.active, self.active.side
-        here = self._local_dir(a)
-        if here is None:
-            self.statusBar().showMessage("Консоль — на этом компьютере; на сервере откроет терминал F2", 6000)
-            here = os.path.expanduser("~")
+        fs, here = (a.fs, a.path) if scheme(a.fs) == "sftp" else (LOCAL, self._local_dir(a))
+        if here is None:                                # архив, список, база — консоль там, где они лежат
+            root = a.fs
+            while getattr(root, "outer_fs", None) is not None:
+                here, root = posixpath.dirname(root.outer_path), root.outer_fs
+            fs = root if scheme(root) == "sftp" or root is LOCAL else LOCAL
+            here = here or os.path.expanduser("~")
         if not isinstance(a, ConsolePanel):
             for p in side.panels():
-                if isinstance(p, ConsolePanel) and p.console.available():
+                if isinstance(p, ConsolePanel) and p.fs is fs and p.console.available():
                     side.bar.setCurrentIndex(side.index_of(p))
-                    p.load(here)
+                    p.load(here, fs=fs)
                     return
-        side.add_tab(here, "", index=side.bar.currentIndex() + 1, fs=LOCAL, console=True)
+        side.add_tab(here, "", index=side.bar.currentIndex() + 1, fs=fs, console=True)
 
     def run_in_console(self, fs, cwd, command) -> bool:
         """Команда плагина (make, git pull) — в консоли. Где: в той, что перед глазами; иначе в свободной вкладке
-        (сначала в соседней панели — файлы остаются видны); нет таких — в консоли Ctrl+O; занята и она — новая
-        вкладка рядом. На сервере — через ssh из неё же."""
-        if fs.local:
-            line, where = command, cwd
-        else:
-            line = shlex.join(ssh_shell_command(fs.alias, cwd)[:-1] + [f"cd {shlex.quote(cwd)} && {command}"])
-            where = None
-        if self.console_shown() and self.console.available():
-            self.console.run(line, where)
+        (сначала в соседней панели — файлы остаются видны); нет таких — новая вкладка в соседней панели.
+        На сервере — в консоли того же сервера."""
+        if fs.local and self.console_shown() and self.console.available():
+            self.console.run(command, cwd)
             return True
         a = self.active
         far = self.rside if a.side is self.lside else self.lside
         order = [a, far.current(), *far.panels(), *a.side.panels()]
-        p = next((p for p in order if isinstance(p, ConsolePanel) and p.console.available()), None)
-        if p is None and (self.console is None or self.console.available()) and not self.console_shown():
-            if self.show_console(sync=False):
-                self.console.run(line, where)
-                self._console_dir = where or self.console.shell.cwd()
-            return True
+        p = next((p for p in order if isinstance(p, ConsolePanel) and p.fs is fs and p.console.available()), None)
+        self.hide_console()
         if p is None:
-            self.hide_console()
-            p = far.add_tab(where or os.path.expanduser("~"), "", fs=LOCAL, console=True)
+            p = far.add_tab(cwd, "", fs=fs, console=True)
         if p.side is not a.side and self.wide_side is not None:
             self.widen(None)
         p.side.bar.setCurrentIndex(p.side.index_of(p))     # фокус остаётся, где был, если сторона чужая
-        p.console.run(line, where)
+        p.console.run(command, cwd)
         return True
 
     def focus_side(self, side):
@@ -2282,7 +2303,7 @@ class MainWindow(QMainWindow):
         if not p.may_close():
             return
         if side.bar.count() == 1 and isinstance(p, ConsolePanel):
-            side.add_tab(p.path, "", fs=LOCAL)              # последняя — на её месте её каталог
+            side.add_tab(p.path, "", fs=p.fs)               # последняя — на её месте её каталог
         elif side.bar.count() == 1:
             if p.fs.local and scheme(p.fs) != "list":
                 return
@@ -3319,8 +3340,13 @@ class MainWindow(QMainWindow):
             if dbfs is not None and c.ssh == fs.alias:
                 self.db_disconnect(dbfs)
         home = os.path.expanduser("~")
-        for p in self.all_panels():        # все вкладки на этом сервере (и в архивах с него) — домой
-            if p.fs is fs or (isinstance(p.fs, ArchiveFS) and p.fs.root_fs() is fs):
+        for p in self.all_panels():        # все вкладки на этом сервере (и в архивах с него) — домой, консоли — закрыть
+            if isinstance(p, ConsolePanel):
+                if p.fs is fs:
+                    if p.side.bar.count() == 1:
+                        p.side.add_tab(home, "", fs=LOCAL)
+                    p.side.close_tab(p.side.index_of(p), ask=False)
+            elif p.fs is fs or (isinstance(p.fs, ArchiveFS) and p.fs.root_fs() is fs):
                 p.load(home, fs=LOCAL)
         self.gc_archives()
         self.check_watches(force=True)       # успеть залить последние правки

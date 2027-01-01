@@ -1,10 +1,11 @@
-"""Консоль внутри программы (Ctrl+O): оболочка пользователя в псевдотерминале, экран — vt.Screen.
+"""Консоль внутри программы (Ctrl+O — вкладкой, Ctrl+Shift+O — на всё окно): оболочка пользователя в псевдотерминале, экран — vt.Screen.
 
 Shell — запуск и обмен байтами, без знания о рисовании; Console — виджет: рисует, переводит клавиши и мышь
 в последовательности xterm, выделяет, прокручивает историю. Пока фокус здесь, клавиши идут программе в
-консоли, а не командам главного окна: себе оставляем только Ctrl+O, Ctrl+Shift+C/V, Shift+Insert,
-Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+W,
-Ctrl+Shift+O, Ctrl+Shift+←/→. F9…F12 отдаём плагинам, пока оболочка ждёт команду.
+консоли, а не командам главного окна: себе оставляем только Ctrl+W, Ctrl+Shift+O, Ctrl+Shift+C/V, Shift+Insert,
+Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Ctrl+←/→, Ctrl+Tab, Ctrl+Shift+Tab,
+Ctrl+Shift+←/→. F9…F12 отдаём плагинам, пока оболочка ждёт команду. В полноэкранных программах (vim, nano, htop)
+Ctrl+W и Ctrl+←/→ — их; там работают Ctrl+Shift+W и Ctrl+Tab.
 """
 import errno
 import fcntl
@@ -156,6 +157,39 @@ class Shell(QObject):
             pass                                       # доживёт сам; зомби уберёт следующий Popen
 
 
+class RemoteShell(Shell):
+    """ssh на сервер. Что делает оболочка там, отсюда не видно — узнаём по меткам перед приглашением
+    (settings.ssh_shell_command): ready — метки идут (bash), here — каталог, waiting — команду отправили,
+    приглашения ещё не было."""
+    ready = waiting = False
+    here = ""
+
+    def mark(self, path):
+        self.ready, self.waiting, self.here = True, False, path
+
+    def write(self, data):
+        if b"\r" in data:
+            self.waiting = True
+        super().write(data)
+
+    def logged_in(self):
+        """Вход завершён: ssh перевёл терминал в «сырой» режим. До того там вопрос о ключе или пароле —
+        печатать команды туда нельзя."""
+        try:
+            return self.fd >= 0 and not termios.tcgetattr(self.fd)[3] & termios.ICANON
+        except termios.error:
+            return False
+
+    def busy(self):
+        return self.fd >= 0 and self.ready and self.waiting
+
+    def running(self):
+        return "команда на сервере" if self.busy() else ""
+
+    def cwd(self):
+        return self.here
+
+
 KEYS = {Qt.Key_Up: "A", Qt.Key_Down: "B", Qt.Key_Right: "C", Qt.Key_Left: "D", Qt.Key_Home: "H", Qt.Key_End: "F"}
 TILDE = {Qt.Key_Insert: 2, Qt.Key_Delete: 3, Qt.Key_PageUp: 5, Qt.Key_PageDown: 6, Qt.Key_F5: 15, Qt.Key_F6: 17,
          Qt.Key_F7: 18, Qt.Key_F8: 19, Qt.Key_F9: 20, Qt.Key_F10: 21, Qt.Key_F11: 23, Qt.Key_F12: 24}
@@ -208,10 +242,10 @@ def encode_key(key, mods, text, app_cursor=False):
 
 
 class Console(QAbstractScrollArea):
-    leave = Signal()                                   # Ctrl+O
+    leave = Signal()                                   # Ctrl+Shift+O
     closed = Signal()                                  # оболочка завершилась
     zoomed = Signal(int)                               # новый размер шрифта
-    command = Signal(str)                              # клавиша для программы: "next", "prev", "close", "new", "left", "right"
+    command = Signal(str)                              # клавиша для программы: "next", "prev", "close", "left", "right", "again"
     started = Signal()                                 # что-то выполняется (заметили опросом)
     done = Signal(str)                                 # команда закончилась; имя — если заметили, какая
     moved = Signal(str)                                # оболочка перешла в каталог
@@ -228,6 +262,9 @@ class Console(QAbstractScrollArea):
         self.sel = None                                # ((строка, столбец), (…)) — сквозные номера
         self._drag = self._unit = None
         self.tabbed = False
+        self.alone = lambda: False                     # вкладка одна: Ctrl+←/→ — оболочке, по словам
+        self.boot = None                               # как запустить оболочку, если не просто start(каталог)
+        self.ended = False                             # ssh не удался: экран оставлен, Enter — ещё раз
         self._entered = self._was_busy = False         # нажали Enter; была занята при прошлом опросе
         self._name = self._dir = ""
         self._todo = None                              # (команда, каталог, крайний срок) — ждёт приглашения
@@ -254,22 +291,31 @@ class Console(QAbstractScrollArea):
         self._make_palette()
 
     # ---------- оболочка ----------
-    def start(self, cwd, cmd=None):
-        """Запустить оболочку (если ещё не работает) в каталоге cwd."""
+    def start(self, cwd, cmd=None, token=""):
+        """Запустить оболочку (если ещё не работает) в каталоге cwd. token — это ssh с метками (RemoteShell)."""
         if self.shell is not None:
             return
         cols, rows = self._grid()
-        self.screen = vt.Screen(cols, rows, self.lines, reply=lambda b: self.shell and self.shell.write(b))
+        self.screen = vt.Screen(cols, rows, self.lines, reply=lambda b: self.shell and Shell.write(self.shell, b),
+                                on_osc=lambda num, arg: self._mark(num, arg, token))
+        self.ended = False
         self.screen.colors, self._brushes = self._base, {}
         self.sel, self.follow, self.dirty = None, True, False
-        self.shell = Shell(cwd, cols, rows, cmd, self)
+        self.shell = (RemoteShell if token else Shell)(cwd, cols, rows, cmd, self)
         self.shell.output.connect(self._output)
         self.shell.finished.connect(self._finished)
         self._entered = self._was_busy = self._fed = False
-        self._name, self._dir = "", cwd
+        self._name, self._dir = "", "" if token else cwd
         self._quiet.start()
         self._watch.start()
         self._refresh()
+
+    def _mark(self, num, arg, token):
+        if num == "7777" and token and arg.startswith(token + ";") and self.shell is not None:
+            self.shell.mark(arg[len(token) + 1:])
+
+    def remote(self):
+        return isinstance(self.shell, RemoteShell)
 
     def _output(self, data):
         self.screen.feed(data)
@@ -303,18 +349,24 @@ class Console(QAbstractScrollArea):
 
     def available(self):
         """Можно дать команду: оболочка ждёт и в строке пусто (или ещё не запущена)."""
-        return self._todo is None and (self.shell is None or not self.dirty and not self.shell.busy())
+        return self._todo is None and not self.ended and (
+            self.shell is None or not self.dirty and not self.shell.busy()
+            and (not self.remote() or self.shell.logged_in()))
 
     def run(self, line, cwd=None):
         """Выполнить команду в каталоге cwd, как если бы её набрали. Сначала cd, потом дождаться приглашения:
         набранное заранее оболочка показала бы дважды. Не перешли в каталог — не запускаем."""
         if self.shell is None:
-            self.start(cwd or os.path.expanduser("~"))
-        elif cwd and os.path.realpath(self.shell.cwd() or "/") != os.path.realpath(cwd):
+            self.boot() if self.boot else self.start(cwd or os.path.expanduser("~"))
+        elif cwd and not self._at(cwd) and (not self.remote() or self.shell.ready):
             self.change_dir(cwd)
-        self._todo = (line, cwd, QDeadlineTimer(5000))
+        self._todo = (line, cwd, QDeadlineTimer(60_000 if self.remote() else 5000))   # на сервер ещё войти
         self._quiet.restart()
         self._try.start()
+
+    def _at(self, path):
+        here = self.shell.cwd() if self.shell is not None else ""
+        return here == path if self.remote() else os.path.realpath(here or "/") == os.path.realpath(path)
 
     def _run_when_ready(self):
         line, cwd, limit = self._todo
@@ -324,7 +376,16 @@ class Console(QAbstractScrollArea):
             self._try.stop()
             self._todo = None
             return
-        there = not cwd or os.path.realpath(sh.cwd() or "/") == os.path.realpath(cwd)
+        if self.remote() and not sh.ready and sh.logged_in() and self._fed and self._quiet.elapsed() > 1500:
+            # меток нет (zsh, fish): каталог проверит сама команда
+            self._try.stop()
+            self._todo = None
+            self.send((f"cd {shlex.quote(cwd)} && " if cwd else "").encode() + line.encode() + b"\r")
+            return
+        if self.remote() and sh.ready and cwd and not self._at(cwd) and not sh.busy() and not late:
+            self.change_dir(cwd)
+            return
+        there = not cwd or self._at(cwd)
         ready = there and not sh.busy() and self._fed and self._quiet.elapsed() > 80
         if not ready and not late:
             return
@@ -339,8 +400,15 @@ class Console(QAbstractScrollArea):
 
     def _finished(self):
         self._watch.stop()
+        failed = self.remote() and self.shell.proc.poll() not in (0, None) and not self.shell.ready
+        lost = self.remote() and self.shell.proc.poll() == 255
         self.shell.deleteLater()
         self.shell = None
+        if failed or lost:                             # сообщение ssh должно остаться на экране
+            self.ended = True
+            self.screen.feed("\r\n\x1b[1;33m[соединения нет]\x1b[0m Enter — ещё раз, Ctrl+W — закрыть\r\n".encode())
+            self._refresh()
+            return
         self.closed.emit()
 
     def stop(self):
@@ -361,7 +429,7 @@ class Console(QAbstractScrollArea):
     def change_dir(self, path):
         """Перейти в каталог — только если оболочка ждёт команду и в строке пусто. -> True, если команда ушла.
         Пробел в начале — чтобы не засорять историю (bash и zsh это умеют)."""
-        if self.shell is None or self.dirty or self.shell.busy():
+        if self.shell is None or self.dirty or self.shell.busy() or self.remote() and not self.shell.ready:
             return False
         self.send(b" cd -- " + shlex.quote(path).encode("utf-8", "surrogateescape") + b"\r")
         return True
@@ -623,16 +691,23 @@ class Console(QAbstractScrollArea):
         k, mods = e.key(), e.modifiers() & ~(Qt.KeypadModifier | Qt.GroupSwitchModifier)
         ctrl, shift = Qt.ControlModifier, Qt.ShiftModifier
         bar = self.verticalScrollBar()
-        if mods == ctrl and latin(k) == "o":
+        if mods == ctrl | shift and latin(k) == "o":
             self.leave.emit()
             return
-        if self.tabbed and mods & ctrl:
+        if mods & ctrl and latin(k) == "w" and (mods == ctrl | shift or mods == ctrl and not self.screen.alt):
+            self.command.emit("close")
+            return
+        if self.tabbed and mods in (ctrl, ctrl | shift):
             name = {(Qt.Key_Tab, False): "next", (Qt.Key_Backtab, True): "prev", (Qt.Key_Tab, True): "prev",
-                    (Qt.Key_Left, True): "left", (Qt.Key_Right, True): "right"}.get((k, bool(mods & shift))) \
-                or (mods == ctrl | shift and {"w": "close", "o": "new"}.get(latin(k)))
+                    (Qt.Key_Left, True): "left", (Qt.Key_Right, True): "right"}.get((k, bool(mods & shift)))
+            if mods == ctrl and not self.screen.alt and not self.alone():   # в vim и nano — по словам
+                name = name or {Qt.Key_Left: "prev", Qt.Key_Right: "next"}.get(k)
             if name:
                 self.command.emit(name)
                 return
+        if self.ended and k in (Qt.Key_Return, Qt.Key_Enter):
+            self.command.emit("again")
+            return
         if mods == ctrl | shift and latin(k) in ("c", "v"):
             self.copy() if latin(k) == "c" else self.paste()
             return
@@ -829,9 +904,8 @@ class Console(QAbstractScrollArea):
         m.addSeparator()
         m.addAction("&Очистить историю", self.clear_history)
         m.addSeparator()
-        m.addAction("На всё &окно / обратно\tCtrl+O" if self.tabbed else "К &панелям\tCtrl+O", self.leave.emit)
-        if self.tabbed:
-            m.addAction("&Закрыть\tCtrl+Shift+W", lambda: self.command.emit("close"))
+        m.addAction("На всё &окно / обратно\tCtrl+Shift+O" if self.tabbed else "К &панелям\tCtrl+Shift+O", self.leave.emit)
+        m.addAction("&Закрыть\tCtrl+W", lambda: self.command.emit("close"))
         m.exec(e.globalPos() if isinstance(e.globalPos(), QPoint) else e.globalPos().toPoint())
         m.deleteLater()
 

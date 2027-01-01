@@ -19,7 +19,7 @@ DEFAULTS = {
     "editor": "",                    # пусто — автоопределение
     "editor_terminal": False,        # для vim/nano/micro — запускать в терминале
     "terminal": "",                  # F2; пусто — автоопределение
-    "console_lines": 10000,          # Ctrl+O: сколько строк вывода помнить
+    "console_lines": 10000,          # консоль: сколько строк вывода помнить
     "plugins_in_console": True,      # make, git pull/push — в консоли, а не в отдельном терминале
     "console_font_size": 0,          # 0 — как в панелях
     "panel_font": "DejaVu Sans Mono",
@@ -173,13 +173,16 @@ def terminal_command(settings: dict, run: list[str] | None = None) -> list[str]:
     return base + exec_args + run if run else base
 
 
-def ssh_shell_command(alias: str, path: str) -> list[str]:
+def ssh_shell_command(alias: str, path: str, token: str = "") -> list[str]:
     """ssh на тот же хост, что у панели, сразу в её каталог. alias — как в ~/.ssh/config или user@host:port;
-    ssh сам дочитает HostName/User/Port/ProxyJump из конфига."""
+    ssh сам дочитает HostName/User/Port/ProxyJump из конфига.
+    token — для нашей консоли: bash перед каждым приглашением шлёт невидимую метку с текущим каталогом
+    (отсюда его не узнать). Метка со случайным token, чтобы её не подделал вывод какого-нибудь файла."""
     host, port = alias, None
     if host.count(":") == 1:                 # user@host:2222 — порт отдельным ключом
         host, p = host.split(":")
         port = p
     cmd = ["ssh", "-t"] + (["-p", port] if port else []) + [host]
     # внутри — оболочка сервера: перейти в каталог и остаться в интерактивной оболочке
-    return cmd + [f"cd {shlex.quote(path)} 2>/dev/null; exec \"$SHELL\" -l"]
+    mark = f"export PROMPT_COMMAND='printf \"\\033]7777;{token};%s\\007\" \"$PWD\"'; " if token else ""
+    return cmd + [f"cd {shlex.quote(path)} 2>/dev/null; {mark}exec \"$SHELL\" -l"]

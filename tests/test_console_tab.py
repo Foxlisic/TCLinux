@@ -1,4 +1,4 @@
-"""Консоль вкладкой (Ctrl+Shift+O): вкладки и панели с клавиатуры, её каталог — каталог панели, команды над
+"""Консоль вкладкой (Ctrl+O), в том числе на сервере по ssh: вкладки и панели с клавиатуры, её каталог — каталог панели, команды над
 файлами её не трогают, закрытие, на всё окно, запоминание; make и git — в консоли (F9), где именно."""
 import os, shutil, sys, tempfile, time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -79,7 +79,7 @@ try:
         QTest.keyClick(p.console, Qt.Key_Return)
 
     # ---------- открыть ----------
-    QTest.keyClick(L.tree, Qt.Key_O, K | S)
+    QTest.keyClick(L.tree, Qt.Key_O, K)
     T = LS.current()
     assert isinstance(T, ConsolePanel) and w.active is T and LS.bar.count() == 2 and w.fkeys.isVisible()
     until(lambda: idle(T), "нет приглашения")
@@ -118,16 +118,20 @@ try:
     assert LS.current() is T and app.focusWidget() is T.console
     QTest.keyClick(T.console, Qt.Key_Backtab, K | S)
     assert LS.current() is L
-    QTest.keyClick(L.tree, Qt.Key_O, K | S)                             # свободная консоль рядом — в неё
+    QTest.keyClick(L.tree, Qt.Key_Right, K)                             # Ctrl+←/→ — по вкладкам, и из консоли
+    assert LS.current() is T and app.focusWidget() is T.console
+    QTest.keyClick(T.console, Qt.Key_Left, K)
+    assert LS.current() is L and app.focusWidget() is L.tree
+    QTest.keyClick(L.tree, Qt.Key_O, K)                                 # свободная консоль рядом — в неё
     assert LS.current() is T and LS.bar.count() == 2
     QTest.keyClick(T.console, Qt.Key_Right, K | S)
     assert w.active is R and app.focusWidget() is R.tree
     QTest.keyClick(R.tree, Qt.Key_Tab)                                  # Tab из файлов — в консоль
     assert w.active is T and app.focusWidget() is T.console
-    # Ctrl+O — на всё окно и обратно
-    QTest.keyClick(T.console, Qt.Key_O, K)
+    # Ctrl+Shift+O — на всё окно и обратно
+    QTest.keyClick(T.console, Qt.Key_O, K | S)
     assert not RS.isVisible() and not w.fkeys.isVisible() and T.isVisible() and app.focusWidget() is T.console
-    QTest.keyClick(T.console, Qt.Key_O, K)
+    QTest.keyClick(T.console, Qt.Key_O, K | S)
     assert RS.isVisible() and w.fkeys.isVisible()
     w.toggle_console()
     w.focus_side(RS)                                                    # ушли в соседнюю — она снова видна
@@ -160,34 +164,27 @@ try:
     QApplication.sendEvent(T.console, ev)
     assert ev.isAccepted()
     until(lambda: "sleep" in T.status.text(), "строка состояния")
-    # вкладка занята — запуск в консоли Ctrl+O
+    # вкладка занята — новая вкладка в соседней (от активной) стороне
     w.set_active(R)
-    assert w.run_in_console(R.fs, one, "make full")
-    until(lambda: w.console_shown() and f"MAKE[full] в {one}" in text(w.console), "Ctrl+O")
-    until(lambda: not w.console.shell.busy(), "make full")
-    # занята и она — новая вкладка в соседней (от активной) стороне
-    w.console.send(b"sleep 31\r")
-    until(lambda: w.console.shell.running() == "sleep", "sleep 31")
-    w.hide_console()
+    R.tree.setFocus()
     assert w.run_in_console(R.fs, two, "make new") and LS.bar.count() == 3
     T2 = LS.current()
     until(lambda: f"MAKE[new] в {two}" in text(T2.console) and idle(T2), "новая вкладка")
+    assert w.active is R
+    # на экране консоль на всё окно — в ней
+    w.toggle_console()
+    until(lambda: w.console.available() and w.console.screen.display()[w.console.screen.y] == "$", "на всё окно")
+    assert w.run_in_console(R.fs, one, "make full")
+    until(lambda: w.console_shown() and f"MAKE[full] в {one}" in text(w.console), "на всё окно — make")
+    until(lambda: w.console.available(), "make full")
+    w.console.send(b"sleep 31\r")
+    until(lambda: w.console.shell.running() == "sleep", "sleep 31")
+    w.hide_console()
     assert w.active is R
     # каталога нет — команда не выполнится где попало
     T2.console.run("make nowhere", os.path.join(tmp, "нет"))
     until(lambda: "не перешла" in w.statusBar().currentMessage(), "отказ", 12)
     assert "MAKE[nowhere]" not in text(T2.console)
-    # сервер — через ssh
-    class Srv:
-        local, alias = False, "user@host:2222"
-    got = []
-    T2.console.run = lambda line, cwd=None: got.append((line, cwd))
-    T2.console.send(b"\x15")
-    until(lambda: T2.console.available(), "свободна")
-    w.run_in_console(Srv, "/srv/a b", "make 'x y'")
-    del T2.console.run
-    import shlex
-    assert shlex.split(got[0][0]) == ["ssh", "-t", "-p", "2222", "user@host", "cd '/srv/a b' && make 'x y'"] and got[0][1] is None, got
     # выключено в настройках — в отдельном терминале
     ran = []
     w.settings["plugins_in_console"] = False
@@ -195,6 +192,7 @@ try:
     w.settings["terminal"] = "xterm"
     w.plugins.host.run_in_terminal(R.fs, one, "make t", True)
     assert ran and ran[0][0][0] == "xterm"
+    w.settings["plugins_in_console"] = True
 
     # ---------- закрыть ----------
     answer[0] = QMessageBox.No                                          # занята: «Нет» — остаётся
@@ -213,6 +211,113 @@ try:
     typ(T2, "exit")
     until(lambda: not isinstance(LS.current(), ConsolePanel), "exit")
     assert LS.bar.count() == 1 and LS.current().path == two and w.active is LS.current()
+
+    # ---------- на сервере ----------
+    # «ssh» — свой: выполняет удалённую команду здесь же настоящим bash; сети и входа тут нет
+    open(os.path.join(bindir, "ssh"), "w").write("""#!/bin/bash
+echo "$@" >> "$SSHLOG"
+[ -n "$SSHFAIL" ] && { echo "Permission denied (publickey)."; exit 255; }
+stty raw -echo
+for last; do :; done
+exec python3 -c 'import pty,sys,os
+def size(): os.system("stty sane")
+pty.spawn(["/bin/sh","-c",sys.argv[1]])' "$last"
+""")
+    os.chmod(os.path.join(bindir, "ssh"), 0o755)
+    os.environ["SSHLOG"] = os.path.join(tmp, "ssh.log")
+    open(os.path.join(os.environ["HOME"], ".bash_profile"), "w").write(". ~/.bashrc\n")
+    from vfs import REGISTRY, LocalFS
+
+    class Remote(LocalFS):
+        local, scheme, alias, prefix = False, "sftp", "user@host:2222", "sftp://user@host:2222"
+        closed = False
+        def uri(self, path):
+            return self.prefix + path
+        def close(self):
+            self.closed = True
+    srv = Remote()
+    REGISTRY.add(srv.prefix, srv)
+    F = LS.current()
+    F.load(one, fs=srv)
+    w.set_active(F)
+    F.tree.setFocus()
+    QTest.keyClick(F.tree, Qt.Key_O, K)
+    V = LS.current()
+    assert isinstance(V, ConsolePanel) and V.fs is srv
+    until(lambda: V.console.shell is not None and V.console.shell.ready and idle(V), "вход на сервер")
+    log = open(os.environ["SSHLOG"]).read()
+    assert log.startswith("-t -p 2222 user@host cd " + one), log
+    assert "7777" not in text(V.console) and V.uri() == srv.prefix + one and "user@host" in V.status.text()
+    typ(V, "cd sub")
+    until(lambda: V.path == one + "/sub" and idle(V), "cd на сервере")
+    assert V.header.text() == srv.prefix + one + "/sub"
+    w.set_active(R)
+    assert w.other() is V and w.other().uri() == srv.prefix + one + "/sub"      # F5 — на сервер, в её каталог
+    V.load(one)
+    until(lambda: V.path == one and idle(V), "cd от панели")
+    # чужая метка (вывод файла) каталог не подменит
+    typ(V, "printf '\\033]7777;zzz;/etc\\007'; echo ok")
+    until(lambda: "ok" in text(V.console) and idle(V), "метка")
+    wait(400)
+    assert V.path == one
+    # make — в консоли того же сервера, а не здесь; видно, что занята
+    w.set_active(V)
+    V.tree.setFocus()
+    QTest.keyClick(V.console, Qt.Key_F9)
+    until(lambda: f"MAKE[all] в {one}" in text(V.console) and idle(V), "F9 на сервере")
+    typ(V, "sleep 0.9")
+    until(lambda: V.console.shell.busy() and "на сервере" in V.status.text(), "занята")
+    assert not V.console.available() and not V.console.change_dir("/")
+    until(lambda: not V.console.shell.busy() and V.console.available(), "освободилась")
+    # новая вкладка на сервере под команду: ждёт входа
+    V.console.send(b"sleep 40\r")
+    w.set_active(F)
+    LS.bar.setCurrentIndex(LS.index_of(F))
+    n = RS.bar.count()
+    assert w.run_in_console(srv, one + "/sub", "make far") and RS.bar.count() == n + 1
+    V2 = RS.current()
+    until(lambda: f"MAKE[far] в {one}/sub" in text(V2.console), "make far")
+    assert V2.fs is srv
+    # закрыли всё серверное — соединение закрывается
+    RS.close_tab(RS.index_of(V2))
+    LS.close_tab(LS.index_of(V))
+    wait(50)
+    assert not srv.closed
+    w.set_active(F)
+    w.op_close_tab()
+    wait(50)
+    assert srv.closed and LS.bar.count() == 1
+    # вход не удался — причина остаётся на экране, Enter — ещё раз
+    srv.closed = False
+    REGISTRY.add(srv.prefix, srv)
+    os.environ["SSHFAIL"] = "1"
+    X = LS.add_tab(one, fs=srv, console=True)
+    until(lambda: X.console.ended, "отказ")
+    assert "Permission denied" in text(X.console) and "Enter" in text(X.console) and not X.console.available()
+    w.grab()
+    del os.environ["SSHFAIL"]
+    w.set_active(X)
+    X.tree.setFocus()
+    QTest.keyClick(X.console, Qt.Key_Return)
+    until(lambda: X.console.shell is not None and X.console.shell.ready and idle(X), "ещё раз")
+    w.disconnect_server(srv)                                            # «Отключиться» закрывает и консоль
+    assert LS.bar.count() == 1 and not isinstance(LS.current(), ConsolePanel) and srv.closed
+    LS.current().load(two)
+    w.set_active(LS.current())
+
+    # ---------- Ctrl+W ----------
+    w.op_console_tab()
+    Z = LS.current()
+    until(lambda: idle(Z), "Z")
+    Z.tree.setFocus()
+    LS.close_others(LS.index_of(Z))                                     # вкладка одна — Ctrl+← по словам
+    sent = []
+    Z.console.shell.write = sent.append
+    QTest.keyClick(Z.console, Qt.Key_Left, K)
+    del Z.console.shell.write
+    assert sent == [b"\x1b[1;5D"], sent
+    QTest.keyClick(Z.console, Qt.Key_W, K)
+    assert LS.bar.count() == 1 and not isinstance(LS.current(), ConsolePanel) and app.focusWidget() is LS.current().tree
 
     # ---------- запоминается ----------
     w.op_console_tab()

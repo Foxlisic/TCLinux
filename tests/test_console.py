@@ -1,4 +1,4 @@
-"""Консоль (Ctrl+O): клавиши -> байты (и в русской раскладке), оболочка, общий каталог с панелью, прокрутка,
+"""Консоль на всё окно (Ctrl+Shift+O): клавиши -> байты (и в русской раскладке), оболочка, общий каталог с панелью, прокрутка,
 выделение, вставка, поток вывода и Ctrl+C, команда в фоне, выход."""
 import os, shutil, sys, tempfile, time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -77,7 +77,7 @@ try:
     c = None
 
     # ---------- показать, выполнить, вернуться ----------
-    QTest.keyClick(L.tree, Qt.Key_O, K)
+    QTest.keyClick(L.tree, Qt.Key_O, K | S)
     c = w.console
     assert w.console_shown() and not w.fkeys.isVisible() and app.focusWidget() is c
     until(idle, "нет приглашения")
@@ -96,7 +96,7 @@ try:
     until(lambda: c.screen.display()[c.screen.y].startswith("$ ls out.txt"), "Tab")
     assert app.focusWidget() is c and w.lside.bar.count() == before
     # недописанная команда: каталог не трогаем, набранное цело
-    QApplication.sendEvent(c, QKeyEvent(QEvent.KeyPress, ord("Щ"), K, ""))   # Ctrl+O в русской раскладке
+    QApplication.sendEvent(c, QKeyEvent(QEvent.KeyPress, ord("Щ"), K | S, ""))   # Ctrl+Shift+O в русской раскладке
     assert not w.console_shown() and w.fkeys.isVisible() and app.focusWidget() is L.tree
     assert "out.txt" in [e.name for e in L.fs.listdir(L.path)]
     assert any(L.tree.topLevelItem(i).data(0, tclinux.ROLE_PATH).endswith("out.txt") for i in range(L.tree.topLevelItemCount()))
@@ -222,6 +222,27 @@ try:
     until(idle, "новая оболочка")
     typ("exit")
     until(lambda: not w.console_shown() and c.shell is None, "exit — к панелям")
+    # Ctrl+W — закрыть: занята — вопрос; в полноэкранной программе (второй экран) это её клавиша
+    w.toggle_console()
+    until(idle, "для Ctrl+W")
+    sent = []
+    c.shell.write = sent.append
+    c.screen.feed(b"\x1b[?1049h")
+    QTest.keyClick(c, Qt.Key_W, K)
+    assert sent == [b"\x17"] and w.console_shown()
+    c.screen.feed(b"\x1b[?1049l")
+    del c.shell.write
+    QTest.keyClick(c, Qt.Key_O, K)                                      # Ctrl+O — программе (nano)
+    assert w.console_shown()
+    QTest.keyClick(c, Qt.Key_U, K)
+    typ("sleep 50")
+    until(lambda: c.shell.running() == "sleep", "sleep 50")
+    answers[0] = QMessageBox.No
+    QTest.keyClick(c, Qt.Key_W, K)
+    assert w.console_shown() and c.shell is not None and "sleep" in asked[-1]
+    answers[0] = QMessageBox.Yes
+    QTest.keyClick(c, Qt.Key_W, K)
+    assert not w.console_shown() and c.shell is None and w.fkeys.isVisible()
     print("console ok")
 finally:
     if w is not None and w.console is not None:

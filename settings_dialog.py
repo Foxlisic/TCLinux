@@ -64,7 +64,7 @@ class SettingsDialog(QDialog):
         self.lines.setSuffix(" строк")
         self.lines.setToolTip("Более старый вывод забывается. Действует со следующего запуска консоли")
         crow = QHBoxLayout()
-        crow.addWidget(QLabel("Консоль (Ctrl+O) помнит последние"))
+        crow.addWidget(QLabel("Консоль помнит последние"))
         crow.addWidget(self.lines)
         crow.addStretch(1)
         l0.addLayout(crow)

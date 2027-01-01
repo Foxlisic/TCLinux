@@ -70,8 +70,9 @@ class Old:
 
 
 class Screen:
-    def __init__(self, cols=80, rows=24, lines=10_000, reply=None):
-        """reply(bytes) — ответы программе (где курсор, что за терминал)."""
+    def __init__(self, cols=80, rows=24, lines=10_000, reply=None, on_osc=None):
+        """reply(bytes) — ответы программе (где курсор, что за терминал); on_osc(номер, текст) — незнакомые OSC."""
+        self.on_osc = on_osc
         self.cols, self.rows = max(2, cols), max(1, rows)
         self.reply = reply or (lambda b: None)
         self.history = deque(maxlen=max(0, lines))
@@ -550,6 +551,8 @@ class Screen:
         elif num in ("10", "11") and arg == "?":
             h = self.colors[num == "11"].lstrip("#")
             self.reply(f"\x1b]{num};rgb:{h[0:2] * 2}/{h[2:4] * 2}/{h[4:6] * 2}\x1b\\".encode())
+        elif self.on_osc is not None:
+            self.on_osc(num, arg)
 
     # ---------- размер ----------
     def resize(self, cols, rows):
