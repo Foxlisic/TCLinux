@@ -1,8 +1,11 @@
 """Make: F9 — make в каталоге активной панели (локально или на SFTP-сервере по ssh).
 
-Одна цель — сразу запуск. Несколько — окно: цель (по умолчанию — последняя запускавшаяся
+Ctrl+F9 — сразу `make -jN`, без вопросов: цель по умолчанию, N — физические ядра той машины, где сборка.
+
+F9: одна цель — сразу запуск. Несколько — окно: цель (по умолчанию — последняя запускавшаяся
 в этом каталоге, иначе цель по умолчанию из Makefile), аргументы, «Запустить».
 """
+import os
 import shlex
 
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
@@ -15,6 +18,7 @@ from .makefile_parser import NAMES, parse_targets
 
 def register(api):
     api.command("run", "&Make…", run, key="F9")
+    api.command("fast", "Make на все &ядра (-j)", run_fast, key="Ctrl+F9")
 
 
 def find_makefile(ctx):
@@ -23,6 +27,36 @@ def find_makefile(ctx):
         if n in names:
             return ctx.join(n)
     return None
+
+
+def physical_cores(cpuinfo: str) -> int:
+    """Физические ядра по /proc/cpuinfo: два потока одного ядра — это одно ядро. Ядра не описаны (ARM,
+    часть виртуалок) — считаем процессоры. 0 — не разобрать."""
+    cores, cpus = set(), 0
+    for block in cpuinfo.split("\n\n"):
+        f = {k.strip(): v.strip() for k, _, v in (line.partition(":") for line in block.splitlines())}
+        if f.get("processor", "").isdigit():
+            cpus += 1
+            if "core id" in f:
+                cores.add((f.get("physical id", "0"), f["core id"]))
+    return len(cores) or cpus
+
+
+_cores = {}                                           # сервер (None — эта машина) -> ядра
+
+
+def cores(ctx) -> int:
+    if ctx.host not in _cores:
+        def read():
+            try:
+                return physical_cores(ctx.read_text("/proc/cpuinfo"))
+            except (OSError, PluginError):
+                return 0
+        n = read() if ctx.is_local else ctx.run_bg("Сколько ядер на сервере", read)
+        if not n:
+            return (os.cpu_count() or 1) if ctx.is_local else 0
+        _cores[ctx.host] = n
+    return _cores[ctx.host]
 
 
 def build_command(target: str, args: str) -> str:
@@ -62,13 +96,31 @@ class MakeDialog(QDialog):
         self.target.setFocus()
 
 
-def run(ctx):
+def makefile_here(ctx):
     if ctx.kind not in ("local", "sftp"):
         ctx.status("Make запускается в обычном каталоге — не внутри архива")
-        return
+        return None
     makefile = find_makefile(ctx)
     if not makefile:
         ctx.status(f"В {ctx.uri} нет Makefile")
+    return makefile
+
+
+def run_fast(ctx):
+    if not makefile_here(ctx):
+        return
+    n = cores(ctx)
+    if not n:
+        ctx.status("Не удалось узнать число ядер на сервере — запусти через F9 с -j в аргументах")
+        return
+    command = f"make -j{n}"
+    ctx.run_in_terminal(command)
+    ctx.status(f"Запущено: {command}")
+
+
+def run(ctx):
+    makefile = makefile_here(ctx)
+    if not makefile:
         return
     targets, default = parse_targets(ctx.read_text(makefile))
     memory = ctx.get("last", {})                      # {каталог: [цель, аргументы]}

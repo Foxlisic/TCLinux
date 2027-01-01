@@ -167,6 +167,22 @@ try:
     assert "кавычка" in shown[-1] and len(ran) == n
     # инъекция через аргументы не проходит: всё экранируется
     assert make_mod.build_command("x", "; rm -rf ~") == "make x ';' rm -rf '~'"
+    # Ctrl+F9 — сразу make -jN, N — физические ядра
+    def cpu(*rows):
+        return "\n\n".join(f"processor\t: {i}\n" + (f"physical id\t: {r[0]}\ncore id\t\t: {r[1]}\n" if r else "")
+                           for i, r in enumerate(rows)) + "\n\nHardware\t: x\n"
+    pc = make_mod.physical_cores
+    assert pc(cpu((0, 0), (0, 1), (0, 0), (0, 1))) == 2          # 2 ядра по 2 потока
+    assert pc(cpu((0, 0), (1, 0), (0, 0), (1, 0))) == 2          # два процессора
+    assert pc(cpu(None, None, None, None)) == 4 and pc("") == 0  # ARM; мусор
+    fast = acts["Make на все &ядра (-j)"]
+    assert fast.shortcut().toString() == "Ctrl+F9"
+    make_mod._cores[None] = 16
+    fast.trigger()
+    assert ran[-1] == (proj, "make -j16", True)
+    make_mod._cores.clear()
+    fast.trigger()
+    assert ran[-1][1] == f"make -j{pc(open('/proc/cpuinfo').read()) or os.cpu_count()}"
     # команда скрипта для терминала: cd, код выхода, ожидание Enter
     script = plugin_api.hold_script("make x", "/a b")
     assert script.startswith("cd '/a b' || exit 1; make x;") and "read _" in script

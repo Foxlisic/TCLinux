@@ -105,7 +105,7 @@ Hotkeys:
   `Ctrl+B C D F H L R T U V W X`, `Ctrl+Shift+F`, `Ctrl+Tab`, `Ctrl+Up`, `Enter`, `Shift+Enter`, `Tab`,
   `Backspace`, `Insert`, `Delete`, `Space`, `Esc`, and **any `Alt+letter`** (menu navigation).
 - If two plugins want the same key, the first loaded (alphabetical by id) gets it.
-- Free and recommended: `F9`–`F12` (`F9` — built-in *Make*, `F12` and `Ctrl+I` — built-in *Git*),
+- Free and recommended: `F9`–`F12` (`F9` and `Ctrl+F9` — built-in *Make*, `F12` and `Ctrl+I` — built-in *Git*),
   `Ctrl+Alt+<letter>`, `Ctrl+Shift+<letter>` (except `Ctrl+Shift+F`). `F2` — built-in *Terminal*.
 - Avoid keys desktops take before the program sees them: `Ctrl+Alt+L` (lock screen), `Ctrl+Alt+T`
   (terminal), `Ctrl+Alt+D` (show desktop), `Ctrl+Alt+Delete`, `Ctrl+Alt+arrows` (workspaces).
@@ -449,16 +449,18 @@ TCLinux treats user data as valuable. A plugin runs with the user's full rights,
 {
   "id": "make",
   "name": "Make",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": 2,
-  "description": "F9 — запустить make в каталоге панели: выбор цели и аргументов",
+  "description": "F9 — запустить make в каталоге панели: выбор цели и аргументов; Ctrl+F9 — сразу make -jN на все физические ядра",
   "author": "TCLinux"
 }
 ```
 
 What it does (read the source in `plugins/make/` — it is the reference implementation):
 
-- `register`: `api.command("run", "&Make…", run, key="F9")`.
+- `register`: `api.command("run", "&Make…", run, key="F9")` and `"fast"` on `Ctrl+F9`.
+- `run_fast(ctx)`: `make -jN` at once; N — physical cores from `/proc/cpuinfo`, read with `ctx.read_text()`,
+  so on an SFTP panel these are the server's cores.
 - `run(ctx)`: outside `local`/`sftp` (e.g. inside an archive) just says so in the status bar;
   finds `GNUmakefile` / `makefile` / `Makefile` via `ctx.listdir()`; reads it with
   `ctx.read_text()`; parses targets **statically** (`makefile_parser.py`, no `make -p`);

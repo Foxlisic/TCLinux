@@ -4,7 +4,7 @@ Shell — запуск и обмен байтами, без знания о ри
 в последовательности xterm, выделяет, прокручивает историю. Пока фокус здесь, клавиши идут программе в
 консоли, а не командам главного окна: себе оставляем только Ctrl+W, Ctrl+Shift+O, Ctrl+Shift+C/V, Shift+Insert,
 Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Ctrl+←/→, Ctrl+Tab, Ctrl+Shift+Tab,
-Ctrl+Shift+←/→. F9…F12 отдаём плагинам, пока оболочка ждёт команду. В полноэкранных программах (vim, nano, htop)
+Ctrl+Shift+←/→. F9…F12 и Ctrl+F9 отдаём плагинам, пока оболочка ждёт команду. В полноэкранных программах (vim, nano, htop)
 Ctrl+W и Ctrl+←/→ — их; там работают Ctrl+Shift+W и Ctrl+Tab.
 """
 import errno
@@ -676,7 +676,8 @@ class Console(QAbstractScrollArea):
     # ---------- клавиатура ----------
     def event(self, e):
         if e.type() == QEvent.ShortcutOverride:
-            if e.key() in (Qt.Key_F9, Qt.Key_F10, Qt.Key_F11, Qt.Key_F12) and not e.modifiers() \
+            if (e.key() in (Qt.Key_F9, Qt.Key_F10, Qt.Key_F11, Qt.Key_F12) and not e.modifiers()
+                    or e.key() == Qt.Key_F9 and e.modifiers() == Qt.ControlModifier) \
                     and not self.screen.alt and self.available():
                 self.command.emit("plugin")            # каталог панели — как в консоли; затем клавишу ловит окно
                 return False                           # F9 — Make; самой оболочке эти клавиши не нужны

@@ -2331,14 +2331,14 @@ class MainWindow(QMainWindow):
 
     def run_in_console(self, fs, cwd, command) -> bool:
         """Команда плагина (make, git pull) — в консоли. Где: в той, что перед глазами; иначе в свободной вкладке
-        (сначала в соседней панели — файлы остаются видны); нет таких — новая вкладка в соседней панели.
+        соседней панели (файлы остаются видны); нет такой — в новой вкладке там же.
         На сервере — в консоли того же сервера."""
         if fs.local and self.console_shown() and self.console.available():
             self.console.run(command, cwd)
             return True
         a = self.active
         far = self.rside if a.side is self.lside else self.lside
-        order = [a, far.current(), *far.panels(), *a.side.panels()]
+        order = [a, far.current(), *far.panels()]
         p = next((p for p in order if isinstance(p, ConsolePanel) and p.fs is fs and p.console.available()), None)
         self.hide_console()
         if p is None:

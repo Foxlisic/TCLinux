@@ -157,6 +157,24 @@ try:
     assert not ev.isAccepted() and T.path == one + "/sub"
     QTest.keyClick(T.console, Qt.Key_F9)
     until(lambda: f"MAKE[inner] в {one}/sub" in text(T.console) and idle(T), "F9 из консоли")
+    ev = QKeyEvent(QEvent.ShortcutOverride, Qt.Key_F9, K)
+    QApplication.sendEvent(T.console, ev)
+    assert not ev.isAccepted()
+    QTest.keyClick(T.console, Qt.Key_F9, K)
+    until(lambda: f"MAKE[-j" in text(T.console) and idle(T), "Ctrl+F9 из консоли")
+    # свободная консоль спрятана в своей стороне — файлы не закрываем, открываем в соседней
+    w.set_active(L)
+    LS.bar.setCurrentIndex(LS.index_of(L))
+    L.load(one)
+    L.tree.setFocus()
+    QTest.keyClick(L.tree, Qt.Key_F9, K)
+    assert LS.current() is L and isinstance(RS.current(), ConsolePanel) and app.focusWidget() is L.tree
+    X = RS.current()
+    until(lambda: f"MAKE[-j" in text(X.console) and idle(X), "Ctrl+F9 в соседней")
+    RS.close_tab(RS.index_of(X))
+    LS.bar.setCurrentIndex(LS.index_of(T))
+    w.set_active(T)
+    T.tree.setFocus()
     # идёт команда — F9 уходит ей
     typ(T, "sleep 30")
     until(lambda: T.console.shell.running() == "sleep", "sleep")
