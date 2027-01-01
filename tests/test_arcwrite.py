@@ -5,7 +5,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
 import arcwrite, fileops
-from arcwrite import Deleter, DirMaker, Packer, Renamer, writable_format
+from arcwrite import Deleter, DirMaker, Packer, Renamer, Updater, writable_format
 from errors import Cancelled
 from vfs import LOCAL
 
@@ -263,6 +263,47 @@ try:
     assert names(arc) == ["e/h2", "e/s", "h"] and read(arc, "h") == read(arc, "e/h2") == read(arc, "e/s") == "DATA"
     assert "зашифрован" in Renamer(UI(), enc, "/s.txt", "/t.txt").run()[0]
     assert DirMaker(UI(), nope, "/a").run() and not os.path.exists(nope)
+
+    # ---------- правка файла ----------
+    new = os.path.join(tmp, "edited")
+    open(new, "w").write("НОВОЕ" * 900)
+    sha = lambda data: arcwrite.digest(io.BytesIO(data))
+    for suf in (".zip", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"):
+        arc = os.path.join(tmp, "upd" + suf)
+        assert not Packer(UI(), arc, [S("a.txt"), S("dir"), S("link")]).run()
+        order = [m.name for m in tarfile.open(arc)] if suf != ".zip" else zipfile.ZipFile(arc).namelist()
+        u = Updater(UI(), arc, "/dir/sub/c.sh", new, sha(b"#!/bin/sh"))
+        assert not u.run() and u.now == arcwrite.file_digest(new), suf
+        assert read(arc, "dir/sub/c.sh") == "НОВОЕ" * 900 and read(arc, "dir/b.txt") == "B" * 5000
+        assert order == ([m.name for m in tarfile.open(arc)] if suf != ".zip" else zipfile.ZipFile(arc).namelist())
+        before = open(arc, "rb").read()
+        u = Updater(UI(), arc, "/dir/sub/c.sh", new, sha(b"#!/bin/sh"))      # в архиве уже другое
+        assert u.run() and u.conflict and open(arc, "rb").read() == before
+        for bad in ("/нет", "/dir"):
+            u = Updater(UI(), arc, bad, new)
+            assert u.run() and u.missing and open(arc, "rb").read() == before
+        assert Updater(UI(), arc, "/a.txt", new + "-нет").run() and open(arc, "rb").read() == before
+        assert Updater(CancelUI(), arc, "/a.txt", new).run() and open(arc, "rb").read() == before
+    with tarfile.open(os.path.join(tmp, "upd.tar")) as t:
+        m = t.getmember("dir/sub/c.sh")
+        assert m.mode & 0o111 and abs(m.mtime - os.stat(new).st_mtime) < 60
+    with zipfile.ZipFile(os.path.join(tmp, "upd.zip")) as z:
+        assert (z.getinfo("dir/sub/c.sh").external_attr >> 16) & 0o111 and z.testzip() is None
+    # повторы имени: правили последний — остаётся один; длинные имена и дробные даты pax; жёсткие ссылки
+    arc = os.path.join(tmp, "upd-dup.tar")
+    with tarfile.open(arc, "w", format=tarfile.PAX_FORMAT) as t:
+        put(t, "f", b"old"); put(t, "f", b"last")
+        ti = tarfile.TarInfo(long); ti.size, ti.mtime = 1, 1000.5
+        t.addfile(ti, io.BytesIO(b"1"))
+        put(t, "h", link=long)
+    u = Updater(UI(), arc, "/f", new, sha(b"last"))
+    assert not u.run() and names(arc).count("f") == 1 and read(arc, "f") == "НОВОЕ" * 900
+    assert not Updater(UI(), arc, "/h", new).run() and read(arc, "h") == "НОВОЕ" * 900 and read(arc, long) == "1"
+    assert not Updater(UI(), arc, "/" + long, new).run() and read(arc, long) == "НОВОЕ" * 900
+    with tarfile.open(arc) as t:
+        assert t.getmember(long).mtime > 1e9
+    assert Updater(UI(), nope, "/a", new).run() and not os.path.exists(nope)
+    assert not [f for f in os.listdir(tmp) if f.endswith(".tclinux-tmp")]
 
     # не тот формат
     try:

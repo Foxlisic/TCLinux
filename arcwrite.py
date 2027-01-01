@@ -1,5 +1,5 @@
 """Запись в архивы: упаковать (Alt+F5), дописать в открытый архив (F5), удалить из него (F8),
-переименовать (Shift+F6) и создать каталог (F7). Только zip и tar(.gz/.bz2/.xz),
+переименовать (Shift+F6), создать каталог (F7) и вернуть правку файла (F4). Только zip и tar(.gz/.bz2/.xz),
 только стандартная библиотека (zipfile, tarfile).
 
 Главное правило — данные не теряются:
@@ -19,6 +19,7 @@
 """
 import copy
 import errno
+import hashlib
 import os
 import posixpath
 import stat as st
@@ -208,6 +209,16 @@ class Packer:
     def _dropped(self, name, is_dir, drop):
         return not is_dir and clean_name(name) in drop      # при замене файла записи каталогов не трогаем
 
+    def _replace_zip(self, old, i, out):
+        """Записать элемент по-своему (Updater). True — записан или пропущен, переносить не надо."""
+        return False
+
+    def _replace_tar(self, old, m, out):
+        return False
+
+    def _verify(self):
+        """Последняя проверка перед подменой архива: OpError — оставить прежний."""
+
     def _new_name(self, name):
         """Имя старого элемента в новом архиве (Renamer меняет, остальные переносят как есть)."""
         return name
@@ -254,6 +265,7 @@ class Packer:
                 self._write_zip(tmp, items, drop)
             else:
                 self._write_tar(tmp, items, drop)
+            self._verify()
             with open(tmp, "rb+") as f:            # сначала на диск, потом подмена
                 os.fsync(f.fileno())
             try:
@@ -308,7 +320,7 @@ class Packer:
                 with zipfile.ZipFile(self.target) as old:
                     out.comment = old.comment
                     for i in old.infolist():
-                        if self._dropped(i.filename, i.is_dir(), drop):
+                        if self._dropped(i.filename, i.is_dir(), drop) or self._replace_zip(old, i, out):
                             continue
                         ni = _copy_zipinfo(i, self._new_name(i.filename))
                         if i.is_dir():
@@ -354,7 +366,7 @@ class Packer:
                 moved = {}                           # выкинутое имя -> жёсткая ссылка, которой достались данные
                 with tarfile.open(self.target, "r:*") as old:
                     for m in old:
-                        if self._dropped(m.name, m.isdir(), drop):
+                        if self._dropped(m.name, m.isdir(), drop) or self._replace_tar(old, m, out):
                             continue
                         if m.islnk() and clean_name(m.linkname) in drop:
                             # данные лежали под выкинутым именем: первая ссылка становится файлом,
@@ -510,6 +522,86 @@ class DirMaker(Packer):
         old = self._old_members()
         self._check_free(name, old)
         return old, [self._dir_item(name)], set()
+
+
+def digest(f) -> str:
+    h = hashlib.sha256()
+    while buf := f.read(CHUNK):
+        h.update(buf)
+    return h.hexdigest()
+
+
+def file_digest(path) -> str:
+    with open(path, "rb") as f:
+        return digest(f)
+
+
+class Updater(Packer):
+    """Вернуть в архив исправленный файл: содержимое `inner` — из локального `source`, остальное как было.
+
+    base — digest содержимого, с которого начали правку: в архиве теперь другое — conflict, архив не тронут
+    (None — не проверять). Элемента уже нет — missing. Имя, права, владелец и место в архиве прежние."""
+    TITLE = "Сохранение в архив"
+
+    def __init__(self, ui, target: str, inner: str, source: str, base=None, label: str = ""):
+        super().__init__(ui, target, [], "", label)
+        self.inner, self.source, self.base_digest = clean_name(inner), source, base
+        self.conflict = self.missing = False
+        self.was = self.now = None                  # digest: что лежало в архиве и что записали
+        self._sig = None
+
+    def _stat(self):
+        s = os.stat(self.source)
+        return s.st_size, s.st_mtime_ns
+
+    def _changes(self):
+        if not os.path.exists(self.target):
+            raise fileops.OpError(f"{self.label}: архива уже нет")
+        old = self._old_members()
+        if self.inner not in old or old[self.inner][0]:
+            self.missing = True
+            raise fileops.OpError(f"{self.label} → {self.inner}: в архиве этого файла уже нет")
+        self._sig = self._stat()
+        return old, [], set()
+
+    def _seen(self, src):
+        """Содержимое элемента, который заменяем. True — первый с этим именем (повторы не нужны)."""
+        first = self.was is None
+        with src:
+            self.was = digest(src)                   # при повторах имени важен последний: его и правили
+        return first
+
+    def _replace_zip(self, old, i, out):
+        if i.is_dir() or clean_name(i.filename) != self.inner:
+            return False
+        if self._seen(old.open(i)):
+            ni = _copy_zipinfo(i, i.filename)
+            ni.date_time = _zip_date(time.time())
+            ni.extra = _strip_extra(ni.extra, {0x000a, 0x5455, 0x5855})     # прежние даты (NTFS, unix)
+            with open(self.source, "rb") as src, \
+                    out.open(ni, "w", force_zip64=self._sig[0] >= zipfile.ZIP64_LIMIT) as dst:
+                self._copy(src, dst, i.filename)
+        return True
+
+    def _replace_tar(self, old, m, out):
+        if not (m.isreg() or m.islnk()) or clean_name(m.name) != self.inner:
+            return False
+        src = old.extractfile(m)
+        if self._seen(src):
+            c = _as_file(m, self._sig[0])
+            c.mtime = int(time.time())
+            c.pax_headers = {k: v for k, v in c.pax_headers.items() if k not in ("mtime", "atime", "ctime")}
+            with open(self.source, "rb") as f:
+                out.addfile(c, _Counting(f, self, m.name))
+        return True
+
+    def _verify(self):
+        if self.base_digest is not None and self.was != self.base_digest:
+            self.conflict = True
+            raise fileops.OpError(f"{self.label} → {self.inner}: файл в архиве изменился")
+        self.now = file_digest(self.source)
+        if self._stat() != self._sig:
+            raise fileops.OpError(f"«{self.inner}» изменился во время сохранения — архив не изменён")
 
 
 class _Counting:

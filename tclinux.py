@@ -339,7 +339,7 @@ class FilePanel(QFrame):
         return self.fs.uri(self.path if path is None else path)
 
     def load(self, path: str, select: str | None = None, row: int = 0, keep_marks: bool = False,
-             fs: FS | None = None):
+             fs: FS | None = None, marks: set | None = None):
         """Открыть каталог. fs — сменить файловую систему (например, с сервера домой)."""
         fs = fs or self.fs
         path = posixpath.normpath(path)
@@ -351,6 +351,8 @@ class FilePanel(QFrame):
         if entries is None:
             return
         old_marks = self.marked if keep_marks and path == self.path and fs is self.fs else set()
+        if marks:                                 # тот же каталог в переоткрытом архиве
+            old_marks = marks
         left_archive = (scheme(self.fs) in ("arc", "list") or getattr(self.fs, "file_db", False)) and fs is not self.fs
         self.fs, self.path = fs, path
         if left_archive:                          # ушли из архива — может, его пора закрыть
@@ -1766,6 +1768,10 @@ class MainWindow(QMainWindow):
             if it and not it.data(0, ROLE_ISDIR) and it.data(0, ROLE_SORT) != "..":
                 self.open_in_editor(LOCAL, it.data(0, ROLE_PATH))
             return
+        if self.in_archive():
+            if it and not it.data(0, ROLE_ISDIR) and self.archive_target(self.active.fs, self.active.path):
+                self.open_remote(self.active.fs, it.data(0, ROLE_PATH), editor=True)
+            return
         if not self.files_only("Редактирование"):
             return
         if it and not it.data(0, ROLE_ISDIR):
@@ -1915,7 +1921,9 @@ class MainWindow(QMainWindow):
         key = (fs.prefix, remote)
         w = self.watches.get(key)
         if w and os.path.exists(w["local"]):
-            return w["local"]
+            if not w.get("inner") or not self.archive_copy_stale(fs, remote, w):
+                return w["local"]
+            watch = True                               # копию обновим — и слежение за ней тоже
         local = self.temp_path(fs, remote)
         try:
             e = self.bg(f"Скачивание {posixpath.basename(remote)}",
@@ -1929,7 +1937,29 @@ class MainWindow(QMainWindow):
             self.watches[key] = dict(local=local, fs=fs, remote=remote, mode=e.mode,
                                      lmtime=os.stat(local).st_mtime_ns, pending=None,
                                      rmtime=e.mtime, rsize=e.size)
+            if isinstance(fs, ArchiveFS):
+                # следим не за открытым архивом (он закроется или переоткроется), а за местом, где он лежит
+                self.watches[key].update(fs=fs.outer_fs, remote=fs.outer_path, inner=remote, failed=False,
+                                         digest=arcwrite.file_digest(local))
         return local
+
+    def archive_copy_stale(self, fs, path, w):
+        """Открытая копия файла из архива без несохранённых правок, а в архиве уже другое содержимое?"""
+        if w["failed"] or os.stat(w["local"]).st_mtime_ns != w["lmtime"]:
+            return False
+
+        def work(ui):
+            with fs.open_read(path) as f:
+                return arcwrite.digest(f)
+        try:
+            return self.bg("Чтение архива", work) != w["digest"]
+        except OSError:
+            return False                               # что не так с архивом, покажет сохранение
+
+    @staticmethod
+    def watch_uri(w):
+        uri = w["fs"].uri(w["remote"])
+        return f"arc:{uri}#{w['inner']}" if w.get("inner") else uri
 
     # ---------- Num+ / Num-: выделение по маске ----------
     def op_mark_mask(self, on: bool):
@@ -2133,8 +2163,9 @@ class MainWindow(QMainWindow):
             if local:
                 subprocess.Popen(["xdg-open", local], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
-                self.statusBar().showMessage(f"{posixpath.basename(path)} открыт из временной копии (архив — "
-                                             "только чтение, правки туда не попадут)", 6000)
+                self.statusBar().showMessage(f"{posixpath.basename(path)} открыт из временной копии — правки "
+                                             "в архив не попадут" + (" (для правки — F4)" if self.archive_writable(fs)
+                                                                     else ""), 6000)
             return
         if not fs.local:
             self.open_remote(fs, path, editor=False)
@@ -2329,7 +2360,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def archive_writable(fs):
-        """Эту панель-архив можно менять: F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
+        """Эту панель-архив можно менять: F4, F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
         return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
                 and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
 
@@ -2384,13 +2415,14 @@ class MainWindow(QMainWindow):
         old = REGISTRY.find("arc:" + fs.uri(path) + "#")
         if not isinstance(old, ArchiveFS):
             return
-        affected = []                                  # (панель, каталог, имя под курсором, строка)
+        affected = []                                  # (панель, каталог, имя под курсором, строка, пометки)
         for p in self.all_panels():
             if isinstance(p.fs, ArchiveFS) and old in p.fs.chain():
                 cur = p.tree.currentItem()
                 affected.append((p, p.path if p.fs is old else "/",
                                  posixpath.basename(cur.data(0, ROLE_PATH)) if cur and cur.data(0, ROLE_SORT) != ".." else None,
-                                 p.tree.indexOfTopLevelItem(cur) if cur else 0))
+                                 p.tree.indexOfTopLevelItem(cur) if cur else 0,
+                                 set(p.marked) if p.fs is old else set()))
         clip = getattr(self, "file_clip", None)
         if clip and isinstance(clip["fs"], ArchiveFS) and old in clip["fs"].chain():
             self.file_clip = None                      # в буфере — файлы из старой версии архива
@@ -2404,15 +2436,15 @@ class MainWindow(QMainWindow):
                     pass
         new = None
         fmt = self.plugins.archive_format(posixpath.basename(path))
-        if affected and fmt:
+        if affected and fmt and not (fs.local and not os.path.exists(path)):   # архива нет — просто в его каталог
             new = self.mount_archive(fs, path, fmt)
-        for p, inner, name, row in affected:
+        for p, inner, name, row, marks in affected:
             if new is None:
                 p.load(posixpath.dirname(path), fs=fs, select=posixpath.basename(path))
                 continue
             folder = new.existing_dir(inner)           # каталог удалили — поднимаемся, как на диске
             if folder == inner:
-                p.load(inner, select=name, row=row, fs=new)
+                p.load(inner, select=name, row=row, fs=new, marks=marks)
             else:
                 p.load(folder, fs=new)
 
@@ -2570,7 +2602,8 @@ class MainWindow(QMainWindow):
                 pass
 
     def open_remote(self, fs, remote, editor: bool):
-        """F4 (editor=True) или двойной клик: скачать, открыть, а сохранения — заливать обратно."""
+        """F4 (editor=True) или двойной клик: скачать, открыть, а сохранения — заливать обратно
+        (на сервер или, если это файл из архива, в архив)."""
         local = self.fetch_remote(fs, remote, watch=True)
         if not local:
             return
@@ -2580,19 +2613,24 @@ class MainWindow(QMainWindow):
             subprocess.Popen(["xdg-open", local], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         self.statusBar().showMessage(
-            f"{fs.uri(remote)} открыт из временной копии — сохранения будут загружены на сервер", 6000)
+            f"{fs.uri(remote)} открыт из временной копии — сохранения будут "
+            + ("записаны в архив" if isinstance(fs, ArchiveFS) else "загружены на сервер"), 6000)
 
     def check_watches(self, force=False):
         """Раз в 1,5 с: изменилась ли временная копия. Заливаем, только когда mtime
         не меняется два опроса подряд — чтобы не схватить файл, который редактор ещё пишет."""
         if bg.busy:
             return
+        # сохранение в архив переоткрывает его в панелях — не под открытым вопросом или меню, которые на него смотрят
+        modal = QApplication.activeModalWidget() or QApplication.activePopupWidget()
         for w in list(self.watches.values()):
+            if w.get("inner") and not force and modal:
+                continue
             try:
                 m = os.stat(w["local"]).st_mtime_ns
             except OSError:
                 continue
-            if m == w["lmtime"]:
+            if m == w["lmtime"] and not (force and w.get("failed")):
                 continue
             if not force and w["pending"] != m:
                 w["pending"] = m
@@ -2600,7 +2638,63 @@ class MainWindow(QMainWindow):
             w["lmtime"], w["pending"] = m, None
             self.upload_watch(w)
 
+    def save_to_archive(self, w):
+        """Файл из архива сохранён в редакторе — переписать архив с новым содержимым."""
+        fs, arc, inner = w["fs"], w["remote"], w["inner"]
+        where = f"«{posixpath.basename(inner)}» в «{posixpath.basename(arc)}»"
+        try:
+            if arcwrite.file_digest(w["local"]) == w["digest"]:
+                w["failed"] = False                    # сохранили без изменений — архив не трогаем
+                return
+        except OSError:
+            pass                                       # причину назовёт сама запись
+        base = w["digest"]
+        while True:
+            jobs = []
+
+            def make(ui, local, label):
+                jobs.append(arcwrite.Updater(ui, local, inner, w["local"], base, label))
+                return jobs[-1]
+            if not fs.local and REGISTRY.find(fs.prefix) is not fs:
+                errors = ["нет подключения к серверу"]
+            else:
+                errors = self.rewrite_archive(fs, arc, "Сохранение в архив", make)
+            job = jobs[-1] if jobs else None
+            if not errors:
+                w["digest"], w["failed"] = job.now, False
+                self.sizer.forget()
+                self.statusBar().showMessage(f"Сохранено в архив: {where}", 5000)
+                return
+            if job and job.conflict:
+                if QMessageBox.question(self, "Файл в архиве изменился",
+                                        f"{self.watch_uri(w)}\n\nизменился в архиве после того, как ты его открыл.\n"
+                                        "Заменить своей версией?") == QMessageBox.Yes:
+                    base = job.was
+                    continue
+                w["digest"], w["failed"] = job.was, False    # больше не спрашиваем про ту же версию
+                return
+            if job and job.missing:
+                if QMessageBox.question(self, "Файла в архиве уже нет",
+                                        f"{self.watch_uri(w)}\n\nудалён или переименован, пока ты его правил.\n"
+                                        "Добавить его в архив снова?") == QMessageBox.Yes:
+                    errors = self.pack_into(LOCAL, [w["local"]], fs, arc, posixpath.dirname(inner).strip("/"))
+                    if not errors:
+                        w["digest"], w["failed"] = arcwrite.file_digest(w["local"]), False
+                        return
+                else:
+                    for k in [k for k, v in self.watches.items() if v is w]:
+                        del self.watches[k]
+                    self.statusBar().showMessage(f"{where}: правки в архив больше не записываются", 8000)
+                    return
+            w["failed"] = True                         # повторим при следующем сохранении и при выходе
+            QMessageBox.warning(self, "TCLinux", f"Не удалось сохранить {where}:\n" + "\n".join(errors[:5]) +
+                                f"\n\nПравка цела во временной копии (до выхода из программы):\n{w['local']}")
+            return
+
     def upload_watch(self, w):
+        if w.get("inner"):
+            self.save_to_archive(w)
+            return
         fs, remote = w["fs"], w["remote"]
         if REGISTRY.find(fs.prefix) is not fs:
             self.statusBar().showMessage(f"Нет подключения — {fs.uri(remote)} не загружен", 8000)
@@ -2640,13 +2734,17 @@ class MainWindow(QMainWindow):
             self._cleanup_tmp()
             return True
         self.check_watches(force=True)
-        names = "\n".join(sorted(w["fs"].uri(w["remote"]) for w in self.watches.values())[:10])
-        if QMessageBox.question(
-                self, "Открытые файлы с сервера",
-                f"Эти файлы открыты из временных копий:\n{names}\n\n"
-                "Всё сохранённое уже загружено. После выхода новые правки на сервер не попадут. Выйти?"
-        ) != QMessageBox.Yes:
-            return False
+        if self.watches:
+            lost = sorted(self.watch_uri(w) for w in self.watches.values() if w.get("failed"))
+            names = "\n".join(sorted(self.watch_uri(w) for w in self.watches.values())[:10])
+            state = ("НЕ СОХРАНЕНЫ в архив и при выходе пропадут правки:\n" + "\n".join(lost[:10]) if lost else
+                     "Всё сохранённое уже записано.")
+            if QMessageBox.question(
+                    self, "Файлы открыты на правку",
+                    f"Эти файлы открыты из временных копий:\n{names}\n\n"
+                    f"{state}\n\nПосле выхода новые правки на сервер и в архив не попадут. Выйти?"
+            ) != QMessageBox.Yes:
+                return False
         self._cleanup_tmp()
         return True
 
