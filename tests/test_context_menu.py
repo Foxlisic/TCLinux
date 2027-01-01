@@ -177,10 +177,14 @@ def register(api):
     L.load(os.path.join(left, "dst"))
     QTest.keyClick(L.tree, Qt.Key_V, Qt.ControlModifier)
     assert os.listdir(os.path.join(left, "dst")) == ["a.txt"] and os.listdir(right) == []
-    w.cmd.setText("echo hello")                                         # командная строка
-    w.cmd.selectAll()
-    QTest.keyClick(w.cmd, Qt.Key_C, Qt.ControlModifier)
+    head = L.header                                                     # в поле ввода Ctrl+C — обычный, с текстом
+    head.start_edit()
+    head.setText("echo hello")
+    head.selectAll()
+    QTest.keyClick(head, Qt.Key_C, Qt.ControlModifier)
     assert QApplication.clipboard().text() == "echo hello" and w.clip_get() is None
+    QTest.keyClick(head, Qt.Key_Escape)
+    assert not head.editing
     # ` (и ё в русской раскладке) — домой
     from PySide6.QtCore import QEvent
     from PySide6.QtGui import QKeyEvent

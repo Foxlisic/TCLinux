@@ -46,7 +46,6 @@ try:
         assert w.active is p
         assert [x for x in w.all_panels() if x.is_active] == [p]
         assert app.focusWidget() is p.tree, app.focusWidget()
-        assert w.cmd_label.text() == p.uri() + ">"
 
     def activate(side):
         w.set_active(side.current())
@@ -60,7 +59,6 @@ try:
         click(b, 2); check(b, 2)                 # в своей стороне — как раньше
 
     activate(LS)
-    w.cmd.setFocus() if hasattr(w, "cmd") else None
     RS.bar.setCurrentIndex(0)                    # программно — активная сторона не меняется
     assert w.active is LS.current()
     activate(LS)

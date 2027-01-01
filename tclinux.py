@@ -774,7 +774,7 @@ class FilePanel(QFrame):
         self.is_active = active
         self._update_header()
         # Цвет курсора задаём для обеих групп палитры: Active (фокус в панели) и Inactive
-        # (фокус ушёл, например, в командную строку) — активная панель остаётся синей в любом случае.
+        # (фокус ушёл, например, в заголовок пути) — активная панель остаётся синей в любом случае.
         pal = self.tree.palette()
         hl = C.CURSOR_ACTIVE if active else C.CURSOR_INACTIVE
         txt = C.CURSOR_ACTIVE_TEXT if active else C.CURSOR_INACTIVE_TEXT
@@ -1377,14 +1377,6 @@ class MainWindow(QMainWindow):
             if scheme(p.fs) != "db":
                 self.plugins.request_status(p)
 
-        # командная строка
-        self.cmd_label = QLabel()
-        self.cmd = QLineEdit()
-        self.cmd.returnPressed.connect(self.run_command)
-        cmd_row = QHBoxLayout()
-        cmd_row.addWidget(self.cmd_label)
-        cmd_row.addWidget(self.cmd, 1)
-
         # кнопки F3..F8
         fkeys = QHBoxLayout()
         fkeys.setSpacing(2)
@@ -1425,7 +1417,6 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
         lay.addWidget(split, 1)
-        lay.addLayout(cmd_row)
         lay.addLayout(fkeys)
         self.setCentralWidget(central)
 
@@ -1577,7 +1568,6 @@ class MainWindow(QMainWindow):
 
     def _on_path_changed(self, *_):
         if self.active:
-            self.cmd_label.setText(self.active.uri() + ">")
             plugins_ = getattr(self, "plugins", None)
             if plugins_ is not None:
                 plugins_.update_buttons()      # кнопки плагинов: доступны ли здесь
@@ -3633,20 +3623,6 @@ class MainWindow(QMainWindow):
                 left = [p for p, _ in failed]
                 errors = self.bg("Удаление", lambda ui: fileops.Remover(ui, fs).run(left))
         self.after_op(errors)
-
-    def run_command(self):
-        cmd = self.cmd.text().strip()
-        if not cmd:
-            return
-        if cmd == "cd" or cmd.startswith("cd "):
-            self.go_to(cmd[3:].strip() or "~")
-        elif not self.active.fs.local:
-            QMessageBox.information(self, "TCLinux", "Команды запускаются локально — перейди в локальную панель.")
-            return
-        else:
-            subprocess.Popen(cmd, shell=True, cwd=self.active.path)
-        self.cmd.clear()
-        self.active.tree.setFocus()
 
     def stub(self, key):
         QMessageBox.information(self, "TCLinux", f"{key}: пока не реализовано\n\n{self.active.current_path()}")
