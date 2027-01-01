@@ -1594,6 +1594,10 @@ class MainWindow(QMainWindow):
             if p.fs is LOCAL and p.path == folder:
                 p.load(folder, select=name, keep_marks=True)
 
+    def audio_format(self, name):
+        """Плагин музыки (API 9) для файла name или None."""
+        return self.plugins.audio_format(name)
+
     def outline_providers(self, name):
         """Плагины структуры (API 7) для файла name — просмотрщик спросит их в фоне."""
         return self.plugins.outline_providers(name)

@@ -43,6 +43,7 @@ class Plugin:
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
         self.archives, self.open_hooks, self.status_providers = [], [], []
         self.databases = []
+        self.audios = []
         self.viewer_commands, self.settings_fn = [], None
         self.outlines = []
 
@@ -256,6 +257,7 @@ class PluginManager:
             self._add_buttons(p, api.commands)
             p.archives, p.open_hooks = api.archives, api.open_hooks
             p.databases = api.databases
+            p.audios = api.audios
             p.status_providers = api.status_providers
             p.viewer_commands, p.settings_fn = api.viewer_commands, api.settings_fn
             p.outlines = api.outlines
@@ -379,6 +381,16 @@ class PluginManager:
         best, best_len = None, 0
         for p in self.plugins:
             for f in p.archives:
+                suf = match_suffix(name, f.suffixes)
+                if suf and len(suf) > best_len:
+                    best, best_len = f, len(suf)
+        return best
+
+    def audio_format(self, name: str):
+        """[API 9] Музыкальный формат по имени файла: самый длинный суффикс среди включённых плагинов."""
+        best, best_len = None, 0
+        for p in self.plugins:
+            for f in p.audios:
                 suf = match_suffix(name, f.suffixes)
                 if suf and len(suf) > best_len:
                     best, best_len = f, len(suf)
@@ -551,6 +563,7 @@ class PluginManager:
             if p.meta.get("description"):
                 text += f"\n    {p.meta['description']}"
             fmts = ([f.title for f in p.archives] + [f"база {f.title}: {' '.join(f.suffixes)}" for f in p.databases]
+                    + [f"музыка {f.title}: {' '.join(f.suffixes)}" for f in p.audios]
                     + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks])
             if fmts:
                 text += "\n    " + "; ".join(fmts)

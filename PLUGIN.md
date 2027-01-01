@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`8` for `database`, `7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`9` for `audio`, `8` for `database`, `7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -207,6 +207,29 @@ allowed with Insert, a confirmation with the number of changed rows before `comm
 any error or «Отмена». Structure editing is not offered for database files.
 
 Reference: `plugins/sqlite/` — `driver.py` has no Qt (stdlib `sqlite3`).
+
+### `api.audio(suffixes, open, title="")` — **[API 9]** music formats for the player in F3
+
+F3 on a file with such a suffix plays it in the program's own player (as mp3): the plugin only turns the
+file into sound. The suffixes are checked **before** the built-in formats.
+
+| Argument | Meaning |
+|---|---|
+| `suffixes` | `[".pt3"]` … case-insensitive; the longest match wins |
+| `open` | `open(path) -> player`. `path` is **always a local file** (from SFTP / an archive — a temporary copy). Runs in a **worker thread** — no Qt, no dialogs. Raise `ValueError("…")` for a file you cannot play: the user sees the text, the file opens as hex |
+| `title` | format name ("Pro Tracker 3") |
+
+The **player** object:
+
+| Member | Meaning |
+|---|---|
+| `tracks` | list of `plugin_api.AudioTrack(title, seconds, artist, album)`, at least one; `seconds` is the expected length (for the progress) |
+| `rate` | samples per second, e.g. `44100` |
+| `first` | optional: index of the track to start with (default `0`) |
+| `render(n)` | iterable of `bytes`: track `n` as PCM — signed 16-bit little-endian, **stereo**, whole samples. Yield pieces of **up to a second**: between them the program updates the progress and stops you when the user closes the window. Must end by itself; over 2 hours is cut. May be called several times, always in a worker thread |
+
+Everything else — window, keys, volume, seeking, the list of tracks, temporary files — is the program's.
+Reference: `plugins/zxmusic/` (`.pt3`, `.ay`; no Qt, no numpy).
 
 ### `api.panel_status(compute)` — **[API 3]** marks on items and a note in the header
 
@@ -502,6 +525,7 @@ run the command. Errors at load time are shown in the plugin manager next to the
 - [ ] Hotkey is not in the reserved list and is not `Alt+letter`
 - [ ] Works on an SFTP panel and inside an archive, or politely says it can't (`if ctx.kind != "local": ctx.status(...)`)
 - [ ] Archive readers: no Qt, fresh file handle in every `open()`, exact `size`, `yield None` during long work
+- [ ] Music players: no Qt, `render()` yields pieces up to a second and ends by itself, bad files raise `ValueError`
 - [ ] Database drivers: no Qt, read-only enforced by the database itself and confirmed by `is_read_only()`, `%s` placeholders, `commit()`/`rollback()` always return to read-only
 - [ ] All shell commands are built with `shell_join` / `shlex.quote`
 - [ ] Destructive actions ask first; expected problems raise `PluginError`

@@ -1,0 +1,8 @@
+{
+  "id": "zxmusic",
+  "name": "Музыка ZX Spectrum",
+  "version": "1.0.0",
+  "api": 9,
+  "description": "F3 на .pt3 (Pro Tracker 3, TurboSound) и .ay — играет в просмотрщике: эмуляция AY-3-8912 и Z80 на чистом Python",
+  "author": "TCLinux"
+}

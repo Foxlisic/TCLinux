@@ -18,6 +18,7 @@ ctx.color(). 5 — buttons on the main toolbar (toolbar=, icon=). 6 — items in
 viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (api.settings). 7 — the
 «Структура» panel of the viewer: symbols of a file (api.viewer_outline). 8 — database files open as a
 database panel (api.database): the plugin is the driver, the program keeps read-only and the SQL checks.
+9 — music formats for the player in F3 (api.audio): the plugin turns a file into sound (PCM).
 Plugins written for older versions still load.
 """
 import posixpath
@@ -26,7 +27,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 8
+API_VERSION = 9
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -92,6 +93,18 @@ class ArchiveEntry:
 
 
 class ArchiveFormat:
+    def __init__(self, plugin_id, suffixes, open, title):
+        self.plugin_id, self.suffixes, self.open, self.title = plugin_id, suffixes, open, title
+
+
+class AudioTrack:
+    """[API 9] One piece of music in a file: what api.audio players report in .tracks."""
+
+    def __init__(self, title: str = "", seconds: float = 0, artist: str = "", album: str = ""):
+        self.title, self.seconds, self.artist, self.album = title, seconds, artist, album
+
+
+class AudioFormat:
     def __init__(self, plugin_id, suffixes, open, title):
         self.plugin_id, self.suffixes, self.open, self.title = plugin_id, suffixes, open, title
 
@@ -164,6 +177,7 @@ class PluginAPI:
         self.commands: list[Command] = []
         self.archives: list[ArchiveFormat] = []
         self.databases: list[DatabaseFormat] = []
+        self.audios: list = []
         self.open_hooks: list[OpenHook] = []
         self.status_providers: list[StatusProvider] = []
         self.viewer_commands: list[ViewerCommand] = []
@@ -250,6 +264,28 @@ class PluginAPI:
             raise TypeError("probe must be callable")
         self.databases.append(DatabaseFormat(self.plugin_id, _suffixes(suffixes, "database"), open,
                                              title or self.plugin_id, probe))
+
+    def audio(self, suffixes, open, title: str = ""):
+        """[API 9] Music files with these suffixes play in the viewer (F3), like mp3.
+
+        suffixes — [".pt3"] … (case-insensitive; the longest match wins, before the built-in formats)
+        open     — function open(path: str) -> player. path is ALWAYS a local file (from SFTP / an
+                   archive — a temporary copy). Runs in a WORKER THREAD: no Qt. Raise ValueError("…")
+                   for a file you cannot play (shown to the user; the file opens as hex). The player:
+                     player.tracks     -> list of AudioTrack, at least one
+                     player.rate       -> samples per second (44100)
+                     player.first      -> optional: index of the track to start with (0)
+                     player.render(n)  -> iterable of bytes: track n as PCM, signed 16 bit little
+                                          endian, STEREO. Yield pieces of up to a second: between
+                                          them the program shows progress and can stop you. Called
+                                          again for every track, always in a worker thread.
+        title    — format name ("Pro Tracker 3")
+        The window, keys, volume, seeking and temporary files are the program's.
+        """
+        if not callable(open):
+            raise TypeError("open must be callable")
+        self.audios.append(AudioFormat(self.plugin_id, _suffixes(suffixes, "audio"), open,
+                                       title or self.plugin_id))
 
     def on_open(self, run, suffixes):
         """[API 2] Take over «open file» (Enter / double click) for these suffixes.

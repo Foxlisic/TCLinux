@@ -318,8 +318,9 @@ class ViewerWindow(QMainWindow):
         self.code_note = ""
         self.hex_pos = 0                          # откуда искать дальше в hex
         self.is_image = imageview.is_image(self.source, sample) or imageview.is_image(path, sample)
-        self.is_audio = not self.is_image and (audioview.is_audio(self.source, sample)
-                                               or audioview.is_audio(path, sample)) and self.size > 0
+        self.audio_format = self._music_plugin(self.source) or self._music_plugin(path)
+        self.is_audio = not self.is_image and bool(self.audio_format or audioview.is_audio(self.source, sample)
+                                                   or audioview.is_audio(path, sample)) and self.size > 0
         if self.is_audio and not audioview.available():
             self.is_audio, self.image_note = False, audioview.NO_MODULE
         if hasattr(self, "md"):
@@ -345,9 +346,14 @@ class ViewerWindow(QMainWindow):
             return
         self._step(delta, imageview.is_image, ("последняя", "первая"), "картинка")
 
+    def _music_plugin(self, name):
+        """Формат музыки из плагина (API 9): он превращает файл в звук, играет всё равно AudioView."""
+        find = getattr(self.host, "audio_format", None)
+        return find(os.path.basename(name)) if find else None
+
     def step_audio(self, delta, auto=False):
         """Соседний трек в той же папке; auto — предыдущий доиграл сам."""
-        self._step(delta, audioview.is_audio, ("последний", "первый"), "трек")
+        self._step(delta, lambda n: audioview.is_audio(n) or bool(self._music_plugin(n)), ("последний", "первый"), "трек")
 
     def _step(self, delta, match, edge, what):
         folder = os.path.dirname(os.path.abspath(self.path))
@@ -507,7 +513,8 @@ class ViewerWindow(QMainWindow):
         elif mode == "audio":
             if self.audio_loaded != self.path:        # вернулись из hex — играет дальше, не сначала
                 self.audio_loaded = self.path
-                self.audio.load(self.path, os.path.basename(self.source), neighbours=self.source == self.path)
+                self.audio.load(self.path, os.path.basename(self.source), neighbours=self.source == self.path,
+                                fmt=self.audio_format)
             self.stack.setCurrentWidget(self.audio)
             self.a_img.setChecked(True)
         else:
@@ -875,7 +882,8 @@ class ViewerWindow(QMainWindow):
     def _status(self, extra=""):
         if self.mode == "audio":
             parts = [self.audio.info, human(self.size),
-                     "Пробел — пауза, ←/→ — перемотка, ↑/↓ — громкость, N/P — соседние, A — подряд"]
+                     "Пробел — пауза, ←/→ — перемотка, ↑/↓ — громкость, N/P — соседние, A — подряд"
+                     + (", PgUp/PgDn — мелодия в файле" if len(self.audio.tracks) > 1 else "")]
             self.statusBar().showMessage("   |   ".join(p for p in parts + [extra] if p))
             return
         if self.mode == "image":

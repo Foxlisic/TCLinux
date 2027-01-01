@@ -7,14 +7,22 @@
 
 QtMultimedia — отдельный пакет в дистрибутивах: нет его — available() вернёт False, файл откроется в hex.
 Модуль тяжёлый (тянет FFmpeg), поэтому загружается только на первом музыкальном файле.
+
+Форматы из плагинов (API 9): плагин в рабочем потоке превращает файл в PCM, мы пишем его во временный WAV
+и играем как обычный файл — поэтому перемотка, громкость и «подряд» у них те же. Мелодий в файле несколько —
+список над шкалой, PgUp/PgDn.
 """
 import os
 import re
+import tempfile
+import threading
+import traceback
+import wave
 import weakref
 
 from PySide6.QtCore import QEvent, QLoggingCategory, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QIcon, QPainter, QPalette, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QSizePolicy, QSlider, QStyle,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QSizePolicy, QSlider, QStyle,
                                QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget)
 
 EXT = {"mp3", "mp2", "wav", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wma", "aif", "aiff", "aifc",
@@ -22,6 +30,7 @@ EXT = {"mp3", "mp2", "wav", "flac", "ogg", "oga", "opus", "m4a", "m4b", "aac", "
 COVERS = ("cover", "folder", "front", "albumart")
 COVER_MAX = 20 << 20                 # файл обложки больше — не читаем
 STEP, BIG_STEP = 5_000, 30_000       # перемотка, мс
+RENDER_MAX = 2 * 3600               # с: больше плагин за раз не насчитает — страховка от бесконечной мелодии
 NO_MODULE = ("нет модуля QtMultimedia: sudo apt install python3-pyside6.qtmultimedia "
              "(или pip install PySide6)")
 
@@ -120,10 +129,86 @@ class Cover(QLabel):
         self._fit()
 
 
+class Rendering(threading.Thread):
+    """Открыть файл плагином и записать мелодию во временный WAV. Итог — сигналами AudioView."""
+
+    def __init__(self, view, fmt, path, reader=None, track=None):
+        super().__init__(daemon=True, name="tclinux: music")
+        self.view, self.fmt, self.path, self.reader, self.track = view, fmt, path, reader, track
+        self.stop, self.wav = threading.Event(), ""
+
+    def _tell(self, signal, *args):
+        if not self.stop.is_set():
+            try:
+                getattr(self.view, signal).emit(self, *args)
+            except RuntimeError:                      # окно уже закрыли
+                self.stop.set()
+
+    def run(self):
+        try:
+            if self.reader is None:
+                self.reader = self.fmt.open(self.path)
+                if not list(self.reader.tracks):
+                    raise ValueError("в файле нет ни одной мелодии")
+                self.track = max(0, min(int(getattr(self.reader, "first", 0)), len(self.reader.tracks) - 1))
+            self._tell("opened")
+            self._render()
+        except (ValueError, OSError) as e:
+            self._tell("broken", str(getattr(e, "strerror", None) or e))
+        except Exception as e:                        # noqa: BLE001 — код плагина
+            traceback.print_exc()
+            self._tell("broken", f"ошибка плагина «{self.fmt.plugin_id}»: {type(e).__name__}: {e}")
+
+    def _render(self):
+        rate = int(self.reader.rate)
+        want = max(1.0, float(self.reader.tracks[self.track].seconds)) * rate * 4
+        fd, self.wav = tempfile.mkstemp(prefix="tclinux-", suffix=".wav")
+        done, shown = 0, -1
+        try:
+            with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as out:
+                out.setnchannels(2)
+                out.setsampwidth(2)
+                out.setframerate(rate)
+                for pcm in self.reader.render(self.track):
+                    if self.stop.is_set():
+                        break
+                    out.writeframesraw(pcm)
+                    done += len(pcm)
+                    if done > RENDER_MAX * rate * 4:
+                        break
+                    percent = min(99, int(done * 100 / want))
+                    if percent != shown:
+                        shown = percent
+                        self._tell("progress", percent)
+            if not done and not self.stop.is_set():
+                raise ValueError("мелодия пустая")
+        except BaseException:
+            self.cancel()
+            raise
+        if self.stop.is_set():
+            self.cancel()
+        else:
+            self._tell("ready")
+
+    def cancel(self):
+        """Остановить и убрать временный файл (можно звать и после окончания)."""
+        self.stop.set()
+        if self.wav:
+            try:
+                os.unlink(self.wav)
+            except OSError:
+                pass
+
+
 class AudioView(QWidget):
     changed = Signal()               # обновить строку состояния
     navigate = Signal(int, bool)     # +1 / -1 — соседний файл; True — сам, по окончании трека
     failed = Signal(str)             # не открылся
+    # от Rendering, из рабочего потока (первый аргумент — он сам: ответы прошлого файла отбрасываем)
+    opened = Signal(object)
+    progress = Signal(object, int)
+    ready = Signal(object)
+    broken = Signal(object, str)
 
     def __init__(self, prefs=None, parent=None):
         """prefs — словарь {"volume": 0…100, "next": bool}, который меняем на месте."""
@@ -131,6 +216,11 @@ class AudioView(QWidget):
         self.prefs = prefs if prefs is not None else {"volume": 80, "next": False}
         self.player = self.out = self.devices = None
         self.path, self.info, self.name = "", "", ""
+        self.fmt, self.job, self.tracks = None, None, []      # формат из плагина
+        self.opened.connect(self._opened)
+        self.progress.connect(lambda job, n: self.note.setText(f"Готовлю звук… {n}%") if job is self.job else None)
+        self.ready.connect(self._ready)
+        self.broken.connect(lambda job, why: self.failed.emit(why) if job is self.job else None)
         self.setFocusPolicy(Qt.StrongFocus)
 
         self.cover = Cover()
@@ -145,6 +235,11 @@ class AudioView(QWidget):
             lb.setTextFormat(Qt.PlainText)        # теги чужие — никакой разметки
         self.note = QLabel(alignment=Qt.AlignCenter)
         self.note.hide()
+
+        self.songs = QComboBox()                  # мелодии в одном файле
+        self.songs.setFocusPolicy(Qt.NoFocus)
+        self.songs.activated.connect(self.play_track)
+        self.songs.hide()
 
         self.seek = JumpSlider(Qt.Horizontal)
         self.seek.sliderMoved.connect(self.seek_to)
@@ -183,6 +278,7 @@ class AudioView(QWidget):
         lay.addWidget(self.cover, 1)
         for w in (self.title, self.artist, self.album, self.note):
             lay.addWidget(w)
+        lay.addWidget(self.songs, 0, Qt.AlignHCenter)
         lay.addLayout(line)
         lay.addLayout(row)
 
@@ -230,8 +326,11 @@ class AudioView(QWidget):
         self._device()
         _views.add(self)
 
-    def load(self, path, name, neighbours=True):
-        """Открыть и играть. Ошибка придёт позже сигналом failed."""
+    def load(self, path, name, neighbours=True, fmt=None):
+        """Открыть и играть. fmt — формат из плагина. Ошибка придёт позже сигналом failed."""
+        self._drop_job()
+        self.fmt, self.tracks = fmt, []
+        self.songs.hide()
         if self.player is None:
             self._create()
         self.path, self.name = path, name
@@ -241,8 +340,60 @@ class AudioView(QWidget):
         self._position(0)
         self._duration(0)
         self.show_tags({}, None)
+        self._device()
+        if fmt is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self._start(Rendering(self, fmt, path))
+            return
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(path)))
         self.play()
+
+    # ---------- форматы из плагинов ----------
+    def _start(self, job):
+        self.job = job
+        self.note.setText("Готовлю звук…")
+        self.note.show()
+        job.start()
+
+    def _drop_job(self):
+        if self.job is not None:
+            self.job.cancel()
+            self.job = None
+
+    def _opened(self, job):
+        if job is not self.job:
+            return
+        if not self.tracks:
+            self.tracks = list(job.reader.tracks)
+            self.songs.clear()
+            self.songs.addItems([f"{i}. {t.title or 'без названия'} — {clock(t.seconds * 1000)}"
+                                 for i, t in enumerate(self.tracks, 1)])
+            self.songs.setVisible(len(self.tracks) > 1)
+        self.songs.setCurrentIndex(job.track)
+        t = self.tracks[job.track]
+        self.show_tags({"title": t.title, "artist": t.artist, "album": t.album,
+                        "track": f"{job.track + 1} из {len(self.tracks)}" if len(self.tracks) > 1 else ""}, None)
+
+    def _ready(self, job):
+        if job is self.job:
+            self._device()                        # убрать «Готовлю звук…»
+            self.player.setSource(QUrl.fromLocalFile(job.wav))
+            self.play()
+
+    def play_track(self, n):
+        """Другая мелодия того же файла."""
+        job = self.job
+        if job is None or not self.tracks or not 0 <= n < len(self.tracks):
+            return
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self._drop_job()
+        self._start(Rendering(self, self.fmt, self.path, job.reader, n))
+
+    def step_track(self, delta):
+        if self.job is not None and self.tracks:
+            self.play_track(self.job.track + delta)
 
     def clear(self):
         """Замолчать и отпустить файл (окно закрывают)."""
@@ -250,6 +401,7 @@ class AudioView(QWidget):
             self.path = ""
             self.player.stop()
             self.player.setSource(QUrl())
+            self._drop_job()
             _views.discard(self)
 
     # ---------- управление ----------
@@ -267,7 +419,7 @@ class AudioView(QWidget):
             return
         if self.playing():
             self.player.pause()
-        else:
+        elif not self.player.source().isEmpty():      # звук ещё готовится — играть нечего
             self.play()
 
     def seek_to(self, ms):
@@ -317,7 +469,12 @@ class AudioView(QWidget):
         self._icon(self.b_play, QStyle.SP_MediaPause if self.playing() else QStyle.SP_MediaPlay)
 
     def _status(self, s):
-        if s == _mm.QMediaPlayer.EndOfMedia and self.path and self.follow.isChecked() and self.follow.isEnabled():
+        if s != _mm.QMediaPlayer.EndOfMedia or not self.path or not self.follow.isChecked():
+            return
+        if self.tracks and self.job is not None and self.job.track + 1 < len(self.tracks):
+            job = self.job                        # сначала — остальные мелодии этого файла
+            QTimer.singleShot(0, self, lambda: self.step_track(1) if self.job is job else None)
+        elif self.follow.isEnabled():
             # не из сигнала: смена источника внутри него перезаходит в проигрыватель
             path = self.path
             QTimer.singleShot(0, self, lambda: self.navigate.emit(1, True) if self.path == path else None)
@@ -328,6 +485,8 @@ class AudioView(QWidget):
             QTimer.singleShot(0, self, lambda: self.failed.emit(text or "не открылся") if self.path == path else None)
 
     def _meta(self):
+        if self.fmt is not None:                  # временный WAV: названия — от плагина
+            return
         md, K = self.player.metaData(), _mm.QMediaMetaData.Key
 
         def text(*keys):
@@ -378,8 +537,11 @@ class AudioView(QWidget):
         """Формат и средний битрейт (по размеру файла: у VBR в заголовке его часто нет)."""
         parts = [os.path.splitext(self.name)[1][1:].upper()]
         ms = self.player.duration() if self.player is not None else 0
+        if self.fmt is not None:
+            parts = [self.fmt.title]
         if ms > 0 and self.path:
             parts.append(clock(ms))
+        if ms > 0 and self.path and self.fmt is None:
             try:
                 parts.append(f"{os.path.getsize(self.path) * 8 / ms:.0f} кбит/с")
             except OSError:
@@ -402,6 +564,7 @@ class AudioView(QWidget):
             return
         keys = {Qt.Key_Space: self.toggle, Qt.Key_MediaTogglePlayPause: self.toggle, Qt.Key_M: self.toggle_mute,
                 Qt.Key_Home: lambda: self.seek_to(0), Qt.Key_A: self.follow.click,
+                Qt.Key_PageDown: lambda: self.step_track(1), Qt.Key_PageUp: lambda: self.step_track(-1),
                 Qt.Key_N: self.b_next.click, Qt.Key_P: self.b_prev.click,
                 Qt.Key_MediaNext: self.b_next.click, Qt.Key_MediaPrevious: self.b_prev.click,
                 Qt.Key_Up: lambda: self.vol.setValue(self.vol.value() + 5),
