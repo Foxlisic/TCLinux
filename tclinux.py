@@ -1995,13 +1995,13 @@ class MainWindow(QMainWindow):
             if on_file:
                 m.addAction("У&паковать…\tAlt+F5", self.op_pack)
                 a = m.addAction("&Переименовать…\tShift+F6", self.op_rename)
+                a.setEnabled(not ro or self.archive_writable(panel.fs))
                 m.addAction("&Групповое переименование…\tCtrl+M", self.op_multirename).setEnabled(not ro)
-                a.setEnabled(not ro)
                 a = m.addAction("&Удалить…\tF8", self.op_delete)
                 a.setEnabled(not ro or self.archive_writable(panel.fs))
             else:
                 a = m.addAction("Создать &каталог…\tF7", self.op_mkdir)
-                a.setEnabled(not ro)
+                a.setEnabled(not ro or self.archive_writable(panel.fs))
         for title, cmds in self.plugins.context_commands(panel):
             m.addSeparator()
             sub = m.addMenu(title) if len(cmds) > 1 else m
@@ -2329,7 +2329,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def archive_writable(fs):
-        """Из этой панели-архива можно удалять и в неё дописывать (zip/tar, не вложенный)."""
+        """Эту панель-архив можно менять: F5 в неё, F7, F8, Shift+F6 (zip/tar, не вложенный)."""
         return (isinstance(fs, ArchiveFS) and scheme(fs) == "arc" and not isinstance(fs.outer_fs, ArchiveFS)
                 and bool(arcwrite.writable_format(posixpath.basename(fs.outer_path))))
 
@@ -2343,7 +2343,7 @@ class MainWindow(QMainWindow):
                                     lambda ui, local, label: arcwrite.Packer(ui, local, srcs, base, label))
 
     def rewrite_archive(self, arc_fs, arc_path, title, make):
-        """Переписать архив: make(ui, локальный путь, подпись) -> Packer/Deleter. -> список ошибок."""
+        """Переписать архив: make(ui, локальный путь, подпись) -> Packer или наследник. -> список ошибок."""
         label = arc_fs.uri(arc_path)
 
         def work(ui):
@@ -3063,6 +3063,9 @@ class MainWindow(QMainWindow):
         if scheme(self.active.fs) == "db":
             self.statusBar().showMessage(f"{what} недоступно в панели базы данных — там только чтение", 5000)
             return False
+        if write and self.archive_writable(self.active.fs):
+            self.statusBar().showMessage(f"{what} внутри архива не поддерживается — скопируй нужное наружу (F5)", 6000)
+            return False
         if write and getattr(self.active.fs, "readonly", False):
             self.statusBar().showMessage(f"{what}: архив открыт только для чтения — скопируй нужное наружу (F5)", 6000)
             return False
@@ -3232,13 +3235,23 @@ class MainWindow(QMainWindow):
             self.active.load(self.active.path, select=os.path.basename(pairs[0][1]))
 
     def op_rename(self):
-        if not self.files_only("Переименование"):
+        in_arc = self.in_archive()
+        if not in_arc and not self.files_only("Переименование"):
+            return
+        t = self.archive_target(self.active.fs, self.active.path) if in_arc else None
+        if in_arc and not t:
             return
         it = self.active.current_path()
         if not it or it == posixpath.dirname(self.active.path):   # [..]
             return
         old = os.path.basename(it)
         new = self.ask_text("Переименование", f"Новое имя для «{old}»:", old)
+        if in_arc:
+            if new and new != old:
+                dst = posixpath.normpath(posixpath.join(self.active.path, new))
+                self.change_archive(t, "Переименование в архиве", dst,
+                                    lambda ui, local, label: arcwrite.Renamer(ui, local, it, dst, label))
+            return
         if new and new != old:
             self.active.marked.clear()          # переименовываем только файл под курсором
             self.op_transfer(move=True, target=new)
@@ -3308,13 +3321,21 @@ class MainWindow(QMainWindow):
 
     # ---------- F7 ----------
     def op_mkdir(self):
-        if not self.files_only("Создание каталога"):
+        in_arc = self.in_archive()
+        if not in_arc and not self.files_only("Создание каталога"):
+            return
+        t = self.archive_target(self.active.fs, self.active.path) if in_arc else None
+        if in_arc and not t:
             return
         name = self.ask_text("Новый каталог", "Имя каталога (можно a/b/c):")
         if not name:
             return
         a = self.active
         path = posixpath.normpath(posixpath.join(a.path, name))
+        if in_arc:
+            self.change_archive(t, "Создание каталога в архиве", path,
+                                lambda ui, local, label: arcwrite.DirMaker(ui, local, path, label))
+            return
         try:
             a.fs.makedirs(path)
         except FileExistsError:
@@ -3328,6 +3349,19 @@ class MainWindow(QMainWindow):
         self.active.load(self.active.path, select=first)
 
     # ---------- F8 / Shift+F8 / Del ----------
+    def in_archive(self):
+        """Активная панель — внутри архива (любого: можно ли его менять, скажет archive_target)."""
+        return isinstance(self.active.fs, ArchiveFS) and scheme(self.active.fs) == "arc"
+
+    def change_archive(self, target, title, path, make):
+        """Переписать архив активной панели и поставить курсор на path (или на его каталог в текущем)."""
+        a = self.active
+        errors = self.rewrite_archive(target[0], target[1], title, make)
+        self.after_op(errors)
+        rel = posixpath.relpath(path, a.path)
+        if not errors and not rel.startswith(".."):
+            a.load(a.path, select=rel.split("/")[0])
+
     def delete_in_archive(self):
         """F8 в панели архива: пересобрать zip/tar без помеченного. Корзины здесь нет."""
         a = self.active
@@ -3348,7 +3382,7 @@ class MainWindow(QMainWindow):
                                            lambda ui, local, label: arcwrite.Deleter(ui, local, src, label)))
 
     def op_delete(self, permanent: bool = False):
-        if isinstance(self.active.fs, ArchiveFS) and scheme(self.active.fs) == "arc":
+        if self.in_archive():
             self.delete_in_archive()
             return
         if not self.files_only("Удаление"):

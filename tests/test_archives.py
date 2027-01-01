@@ -218,10 +218,11 @@ try:
     assert REGISTRY.find(pnl.fs.prefix) is pnl.fs
     enter("src")
     assert pnl.path == "/src"
-    # запреты: F7, F8, F6, Shift+F4 — ничего не меняют
-    for op in (w.op_mkdir, w.op_delete, lambda: w.op_transfer(move=True), w.op_new_file):
+    # запреты: F6, Shift+F4 — ничего не меняют (F7, F8, Shift+F6 в zip/tar можно — см. test_pack.py)
+    for op in (lambda: w.op_transfer(move=True), w.op_new_file):
+        w.statusBar().clearMessage()
         op()
-    assert "только для чтения" in w.statusBar().currentMessage()
+        assert "внутри архива не поддерживается" in w.statusBar().currentMessage()
     # F5: копируем выделенное наружу (в другую панель)
     pnl.marked = {"/src/hello.txt", "/src/sub"}
     w.op_transfer(move=False, target=out_dir + "/")

@@ -1,11 +1,11 @@
 """Запись в архивы (arcwrite): новый zip/tar.*, дописать в существующий, совпадения имён (заменить /
 пропустить / отмена), файл против каталога, ссылки, права; при любой ошибке и отмене архив цел."""
-import io, os, shutil, stat, sys, tarfile, tempfile, zipfile
+import io, os, shutil, stat, sys, tarfile, tempfile, zipfile, zlib
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
 import arcwrite, fileops
-from arcwrite import Deleter, Packer, writable_format
+from arcwrite import Deleter, DirMaker, Packer, Renamer, writable_format
 from errors import Cancelled
 from vfs import LOCAL
 
@@ -217,6 +217,52 @@ try:
     assert "зашифрован" in errs[0]
     nope = os.path.join(tmp, "nope.zip")
     assert Deleter(UI(), nope, ["/a"]).run() and not os.path.exists(nope)
+
+    # ---------- переименование и новый каталог ----------
+    for suf in (".zip", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"):
+        arc = os.path.join(tmp, "ren" + suf)
+        assert not Packer(UI(), arc, [S("a.txt"), S("dir"), S("link")]).run()
+        assert not Renamer(UI(), arc, "/a.txt", "/Имя.txt").run()
+        assert not Renamer(UI(), arc, "/dir", "/Папка").run()
+        assert names(arc) == sorted(["Имя.txt", "link", "Папка/", "Папка/b.txt", "Папка/loop", "Папка/sub/",
+                                     "Папка/sub/c.sh"]), (suf, names(arc))
+        assert read(arc, "Папка/b.txt") == "B" * 5000 and read(arc, "Имя.txt") == "A"
+        assert not DirMaker(UI(), arc, "/new/deep").run() and "new/deep/" in names(arc)
+        assert not Renamer(UI(), arc, "/Имя.txt", "/new/deep/a").run() and read(arc, "new/deep/a") == "A"
+        before = open(arc, "rb").read()
+        for job in (Renamer(UI(), arc, "/link", "/Папка"), Renamer(UI(), arc, "/Папка", "/link"),
+                    Renamer(UI(), arc, "/Папка", "/Папка/x"), Renamer(UI(), arc, "/нет", "/x"),
+                    Renamer(UI(), arc, "/link", "/a\\b"), Renamer(UI(), arc, "/link", "/"),
+                    Renamer(UI(), arc, "/", "/x"), Renamer(UI(), arc, "/link", "/Папка/b.txt/x"),
+                    Renamer(CancelUI(), arc, "/link", "/x"), DirMaker(CancelUI(), arc, "/x"),
+                    DirMaker(UI(), arc, "/new"), DirMaker(UI(), arc, "/link"), DirMaker(UI(), arc, "/"),
+                    DirMaker(UI(), arc, "/Папка/b.txt/x")):
+            assert job.run() and open(arc, "rb").read() == before, suf
+    assert not [f for f in os.listdir(tmp) if f.endswith(".tclinux-tmp")]
+    # права целы, у похожих имён — ничего; каталог без своей записи; опустевший каталог остаётся
+    with tarfile.open(os.path.join(tmp, "ren.tar")) as t:
+        assert t.getmember("Папка/sub/c.sh").mode & 0o111 and t.getmember("link").linkname == "a.txt"
+    arc = os.path.join(tmp, "nodirs2.zip")
+    with zipfile.ZipFile(arc, "w") as z:
+        z.writestr("d/one", "1"); z.writestr("d2/two", "2")
+        zi = zipfile.ZipInfo("u.txt")
+        zi.extra = b"\x75\x70\x05\x00" + b"\x01" + zlib.crc32(b"u.txt").to_bytes(4, "little")
+        z.writestr(zi, "u")
+    assert not Renamer(UI(), arc, "/d", "/e").run() and names(arc) == ["d2/two", "e/one", "u.txt"]
+    assert not Renamer(UI(), arc, "/e/one", "/one").run() and names(arc) == ["d2/two", "e/", "one", "u.txt"]
+    assert not Renamer(UI(), arc, "/u.txt", "/v.txt").run()
+    with zipfile.ZipFile(arc) as z:
+        assert z.read("v.txt") == b"u" and z.getinfo("v.txt").extra == b"" and z.testzip() is None
+    # tar: жёсткие ссылки следуют за переименованным, в том числе с длинными именами (pax)
+    arc = os.path.join(tmp, "renhard.tar.gz")
+    with tarfile.open(arc, "w:gz", format=tarfile.PAX_FORMAT) as t:
+        put(t, "d/" + long, b"DATA"); put(t, "h", link="d/" + long); put(t, "d/h2", link="d/" + long)
+    assert not Renamer(UI(), arc, "/d", "/e").run()
+    assert names(arc) == sorted(["e/" + long, "e/h2", "h"]) and read(arc, "h") == read(arc, "e/h2") == "DATA"
+    assert not Renamer(UI(), arc, "/e/" + long, "/e/s").run()
+    assert names(arc) == ["e/h2", "e/s", "h"] and read(arc, "h") == read(arc, "e/h2") == read(arc, "e/s") == "DATA"
+    assert "зашифрован" in Renamer(UI(), enc, "/s.txt", "/t.txt").run()[0]
+    assert DirMaker(UI(), nope, "/a").run() and not os.path.exists(nope)
 
     # не тот формат
     try:

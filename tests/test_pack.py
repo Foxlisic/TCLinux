@@ -144,8 +144,44 @@ try:
     assert R.path == "/sub" and R.tree.indexOfTopLevelItem(R.tree.currentItem()) == row    # курсор рядом
     m = w.build_context_menu(R, R.tree.currentItem())
     on = {a.text().replace("&", "").split("…")[0]: a.isEnabled() for a in m.actions()}
-    assert on["Удалить"] and not on["Переименовать"], on
+    assert on["Удалить"] and on["Переименовать"] and not on["Групповое переименование"], on
     m.deleteLater()
+    # Shift+F6 и F7 в архиве: курсор — на новое имя
+    reply = [None]
+    w.ask_text = lambda *a, **k: reply[0]
+    R.load("/sub", fs=R.fs, select="a.txt")
+    ls = lambda p: sorted(e.name for e in R.fs.listdir(p))
+    for reply[0] in (None, "", "a.txt"):                                 # отмена, пусто, то же имя
+        fs0 = R.fs
+        w.op_rename()
+        assert R.fs is fs0
+    reply[0] = "z.txt"
+    w.op_rename()
+    assert not warned and ls("/sub") == ["c.txt", "z.txt"] and R.current_path() == "/sub/z.txt", warned
+    reply[0] = "c.txt"
+    w.op_rename()
+    assert "уже есть" in warned.pop() and ls("/sub") == ["c.txt", "z.txt"]
+    reply[0] = "a.txt"
+    w.op_rename()
+    reply[0] = "n1/n2"
+    w.op_mkdir()
+    assert not warned and ls("/sub/n1") == ["n2"] and R.current_path() == "/sub/n1", warned
+    w.op_mkdir()
+    assert "уже есть" in warned.pop()
+    m = w.build_context_menu(R, None)
+    assert [a.isEnabled() for a in m.actions() if "каталог" in a.text()] == [True]
+    m.deleteLater()
+    w.op_transfer(move=True)                                             # F6 наружу — по-прежнему нельзя
+    assert "не поддерживается" in w.statusBar().currentMessage()
+    w.op_delete()
+    R.load("/", fs=R.fs, select="sub")
+    reply[0] = "sub2"
+    w.op_rename()
+    assert ls("/sub2") == ["a.txt", "c.txt"] and R.current_path() == "/sub2"
+    reply[0] = "sub"
+    w.op_rename()
+    R.load("/sub", fs=R.fs)
+    assert not warned, warned
     R.marked = {"/sub/a.txt", "/sub/c.txt"}
     w.op_delete()
     assert R.path == "/sub" and R.fs.listdir("/sub") == []               # опустевшая папка осталась
@@ -176,6 +212,10 @@ try:
     n = len(asked)
     w.op_delete()
     assert "только для чтения" in warned[-1] and len(asked) == n          # и удалять — не спрашивая
+    for op in (w.op_rename, w.op_mkdir):
+        warned.clear()
+        op()
+        assert "только для чтения" in warned[-1], warned
     w.set_active(L)
     shutil.copy(arc, os.path.join(left, "inner.zip"))
     with zipfile.ZipFile(os.path.join(right, "outer.zip"), "w") as z:

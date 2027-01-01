@@ -1,4 +1,5 @@
-"""Запись в архивы: упаковать (Alt+F5), дописать в открытый архив (F5) и удалить из него (F8). Только zip и tar(.gz/.bz2/.xz),
+"""Запись в архивы: упаковать (Alt+F5), дописать в открытый архив (F5), удалить из него (F8),
+переименовать (Shift+F6) и создать каталог (F7). Только zip и tar(.gz/.bz2/.xz),
 только стандартная библиотека (zipfile, tarfile).
 
 Главное правило — данные не теряются:
@@ -207,6 +208,32 @@ class Packer:
     def _dropped(self, name, is_dir, drop):
         return not is_dir and clean_name(name) in drop      # при замене файла записи каталогов не трогаем
 
+    def _new_name(self, name):
+        """Имя старого элемента в новом архиве (Renamer меняет, остальные переносят как есть)."""
+        return name
+
+    @staticmethod
+    def _dir_item(name):
+        now = time.time()
+        return _Item(None, "", name, Entry(name=posixpath.basename(name), path="/" + name,
+                                           mode=st.S_IFDIR | 0o755, size=0, mtime=now, atime=now))
+
+    def _emptied(self, parents, left):
+        """Каталоги, из которых всё ушло, остаются: в zip/tar своей записи у них могло не быть."""
+        return [self._dir_item(d) for d in sorted(parents - {""})
+                if not any(n == d or n.startswith(d + "/") for n in left)]
+
+    def _check_free(self, name, old):
+        """Новому имени ничего не мешает — иначе OpError (архив не меняем)."""
+        if name in old or any(n.startswith(name + "/") for n in old):
+            raise fileops.OpError(f"В архиве уже есть «{name}» (ссылки и спецфайлы в панели не видны) — "
+                                  "ничего не меняю.")
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            up = "/".join(parts[:i])
+            if up in old and not old[up][0]:
+                raise fileops.OpError(f"«{up}» в архиве — файл, а не каталог — ничего не меняю.")
+
     # ---------- запуск ----------
     def run(self) -> list[str]:
         self.ui.begin(self.TITLE, 0)
@@ -283,7 +310,7 @@ class Packer:
                     for i in old.infolist():
                         if self._dropped(i.filename, i.is_dir(), drop):
                             continue
-                        ni = _copy_zipinfo(i)
+                        ni = _copy_zipinfo(i, self._new_name(i.filename))
                         if i.is_dir():
                             out.writestr(ni, b"")
                             continue
@@ -347,9 +374,10 @@ class Packer:
                             moved[gone] = m.name
                         elif m.isreg():
                             src = old.extractfile(m)         # дырки sparse разворачиваются здесь
-                            out.addfile(_as_file(m, m.size) if m.issparse() else m, _Counting(src, self, m.name))
+                            out.addfile(self._header(_as_file(m, m.size) if m.issparse() else m),
+                                        _Counting(src, self, m.name))
                         else:
-                            out.addfile(m)       # каталоги, ссылки, устройства — как были
+                            out.addfile(self._header(m))       # каталоги, ссылки, устройства — как были
             for it in items:
                 e = it.entry
                 ti = tarfile.TarInfo(it.name)
@@ -376,6 +404,17 @@ class Packer:
                         out.addfile(ti, _Counting(src, self, it.name))
                 else:
                     self.errors.append(f"{it.fs.uri(it.path)}: не файл и не каталог (устройство, сокет) — пропущен")
+
+    def _header(self, m):
+        """Заголовок tar с новым именем; жёсткая ссылка хранит имя цели — оно тоже могло смениться."""
+        name = self._new_name(m.name)
+        link = self._new_name(m.linkname) if m.islnk() else m.linkname
+        if name == m.name and link == m.linkname:
+            return m
+        c = _relink(m, link) if link != m.linkname else copy.copy(m)
+        c.name = name
+        c.pax_headers = {k: v for k, v in c.pax_headers.items() if k != "path"}
+        return c
 
     def _copy(self, src, dst, label):
         n = 0
@@ -416,13 +455,61 @@ class Deleter(Packer):
             parents.add(posixpath.dirname(name))
         if not drop:
             return None
-        # каталог, из которого удалили всё, остаётся: в zip/tar своей записи у него могло не быть
-        items, now = [], time.time()
-        for d in sorted(parents - {""}):
-            if not any(n == d or n.startswith(d + "/") for n in old if n not in drop):
-                items.append(_Item(None, "", d, Entry(name=posixpath.basename(d), path="/" + d,
-                                                      mode=st.S_IFDIR | 0o755, size=0, mtime=now, atime=now)))
-        return old, items, drop
+        return old, self._emptied(parents, [n for n in old if n not in drop]), drop
+
+
+def _inner_name(path):
+    """Имя, которое ввёл пользователь, -> имя в архиве; негодное — OpError, а не тихая замена."""
+    name = path.strip("/")
+    if clean_name(name) != name:
+        raise fileops.OpError(f"Имя не годится для архива: «{path}»")
+    return name
+
+
+class Renamer(Packer):
+    """Переименовать (или переместить внутри архива) src -> dst; каталог — со всем содержимым,
+    в том числе с тем, чего в панели не видно. Занятое имя — ошибка, не замена."""
+    TITLE = "Переименование в архиве"
+
+    def __init__(self, ui, target: str, src: str, dst: str, label: str = ""):
+        super().__init__(ui, target, [], "", label)
+        self.src, self.dst = src.strip("/"), dst
+
+    def _new_name(self, name):
+        n = clean_name(name)
+        if n is None or not (n == self.src or n.startswith(self.src + "/")):
+            return name
+        slash = "/" if name.endswith("/") else ""        # так zip отмечает каталоги
+        return self.dst + n[len(self.src):] + slash
+
+    def _changes(self):
+        self.dst = _inner_name(self.dst)
+        old = self._old_members()
+        hit = {n for n in old if n == self.src or n.startswith(self.src + "/")} if self.src else set()
+        if not hit:
+            raise fileops.OpError(f"{self.label} → {self.src or '/'}: в архиве этого уже нет")
+        if self.dst.startswith(self.src + "/"):
+            raise fileops.OpError("Нельзя переместить каталог внутрь самого себя.")
+        self._check_free(self.dst, old)
+        left = [self._new_name(n) for n in old]
+        return old, self._emptied({posixpath.dirname(self.src)}, left), set()
+
+
+class DirMaker(Packer):
+    """Создать в архиве пустой каталог (можно a/b/c)."""
+    TITLE = "Создание каталога в архиве"
+
+    def __init__(self, ui, target: str, path: str, label: str = ""):
+        super().__init__(ui, target, [], "", label)
+        self.path = path
+
+    def _changes(self):
+        name = _inner_name(self.path)
+        if not os.path.exists(self.target):
+            raise fileops.OpError(f"{self.label}: архива уже нет")
+        old = self._old_members()
+        self._check_free(name, old)
+        return old, [self._dir_item(name)], set()
 
 
 class _Counting:
@@ -462,25 +549,26 @@ def _as_file(m, size):
     return c
 
 
-def _copy_zipinfo(i):
-    n = zipfile.ZipInfo(i.filename, i.date_time)
+def _copy_zipinfo(i, name):
+    n = zipfile.ZipInfo(name, i.date_time)
     for a in ("compress_type", "comment", "extra", "create_system", "external_attr", "internal_attr",
               "flag_bits"):
         setattr(n, a, getattr(i, a))
     n.flag_bits &= 0x800                                 # оставляем только «имя в UTF-8»
     if n.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
         n.compress_type = zipfile.ZIP_DEFLATED
-    n.extra = _strip_zip64(i.extra)
+    # zip64 zipfile допишет сам (иначе будет два); 0x7075 — старое имя в Unicode, после смены имени лишнее
+    n.extra = _strip_extra(i.extra, {0x0001} if name == i.filename else {0x0001, 0x7075})
     return n
 
 
-def _strip_zip64(extra: bytes) -> bytes:
-    """Убрать из extra старое поле zip64 (0x0001) — zipfile допишет своё, иначе будет два."""
+def _strip_extra(extra: bytes, tags) -> bytes:
+    """Убрать из extra поля с этими номерами."""
     out, i = b"", 0
     while i + 4 <= len(extra):
         tag = int.from_bytes(extra[i:i + 2], "little")
         ln = int.from_bytes(extra[i + 2:i + 4], "little")
-        if tag != 0x0001:
+        if tag not in tags:
             out += extra[i:i + 4 + ln]
         i += 4 + ln
     return out

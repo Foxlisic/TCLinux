@@ -27,3 +27,8 @@
 - `tclinux.py`: `delete_in_archive()`, общий `rewrite_archive()` для добавления и удаления; `remount_archive` сохраняет курсор. `ArchiveFS.readonly` остаётся True: F4/F6/F7 в архиве по-прежнему запрещены.
 - `plugins/archives/readers.py`: пустой tar (только нулевые блоки) — не ошибка.
 - Тесты: `test_arcwrite.py`, `test_pack.py`; в `test_context_menu.py` «Удалить» в zip/tar теперь доступно.
+
+## 2027-01-01: Shift+F6 и F7 внутри архива (версия 1.22.0)
+- `arcwrite.py`: `Renamer` и `DirMaker` — наследники `Packer`; имена старых элементов проходят через `_new_name()`. В tar меняется и цель жёстких ссылок; симлинки не трогаем, как и на диске.
+- `tclinux.py`: `in_archive()`, `change_archive()`; ветки в `op_rename` и `op_mkdir`. `ArchiveFS` по-прежнему readonly: F4, F6 и Ctrl+M в архиве не работают.
+- Тесты: `test_arcwrite.py`, `test_pack.py`; в `test_archives.py` и `test_multirename.py` — новые тексты запретов.

@@ -240,7 +240,7 @@ try:
     L.enter()
     seen.clear()
     w.op_multirename()
-    assert not seen and "только для чтения" in w.statusBar().currentMessage()
+    assert not seen and "внутри архива не поддерживается" in w.statusBar().currentMessage()
     print("multirename window ok")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
