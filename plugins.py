@@ -299,7 +299,8 @@ class PluginManager:
         cmds = [c for c in commands if c.toolbar]
         if tb is None or not cmds:
             return
-        sep = tb.addSeparator()
+        end = getattr(self.main, "toolbar_end", None)        # правее — только сообщения программы
+        sep = tb.insertSeparator(end)
         self.tool_actions.append((sep, None))
         for c in cmds:
             title = c.title.replace("&", "").rstrip("…").strip()
@@ -307,7 +308,7 @@ class PluginManager:
             a = QAction(icon, title, self.main) if icon is not None else QAction(title, self.main)
             a.setToolTip(c.tooltip or (title + (f" ({c.key})" if c.key else "")))
             a.triggered.connect(lambda _=False, c=c: self.run(c))
-            tb.addAction(a)
+            tb.insertAction(end, a)
             self.tool_actions.append((a, c))
         self.update_buttons()
 

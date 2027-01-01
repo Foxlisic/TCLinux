@@ -586,6 +586,7 @@ texlive-lang-cyrillic` или `sudo apt install weasyprint python3-markdown`.
   `tests/test_trdos.py`, `tests/test_sqlite.py`); правила — `PLUGIN.md`.
 - `dbfs.FileDbFS` / `dbdrv.FileSession` — файл базы (SQLite) как панель базы поверх драйвера из плагина (API 8).
 - `arcfs.py` — архив как каталог «только чтение» поверх читателя из плагина; `errors.py` — общие исключения.
+- `msgbar.py` — сообщения программы на панели инструментов (вместо строки состояния).
 - `imageview.py` — картинки, `audioview.py` — музыка в просмотрщике (вид 4).
 - `dirsize.py` — размер папок в фоне (Пробел); `syncdirs.py` / `sync_dialog.py` — синхронизация каталогов.
 - `renamer.py` / `rename_dialog.py` — групповое переименование (Ctrl+M): маски и безопасное выполнение / окно.

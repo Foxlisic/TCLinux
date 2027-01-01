@@ -402,7 +402,7 @@ inside `ctx.run_bg`, and only when `ctx.is_local` is `True`.
 | `ctx.info(text)` | information box |
 | `ctx.warn(text)` | warning box |
 | `ctx.ask(text) -> bool` | Yes/No question |
-| `ctx.status(text, ms=5000)` | message in the status bar (preferred for "nothing to do") |
+| `ctx.status(text, ms=5000)` | message on the right of the main toolbar (preferred for "nothing to do") |
 | `ctx.color(name)` | **[API 2]** `"#rrggbb"` of the current light/dark theme: `"text"`, `"bg"`, `"hint"`, `"error"`, `"ok"`, `"accent"`; **[API 4]** also the panel status colors `"modified"`, `"added"`, `"renamed"`, `"untracked"`, `"conflict"`, `"ignored"`, `"changed_inside"` — never hard-code colors in your dialogs |
 | `raise PluginError(text)` | stop the command and show `text` as a warning (no traceback) |
 

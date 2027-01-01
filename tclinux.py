@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 
 import fileops
+from msgbar import MessageBar
 from version import APP_NAME, __version__
 from bg import run_bg
 import bg
@@ -1538,7 +1539,15 @@ class MainWindow(QMainWindow):
         a.setShortcut(QKeySequence("Ctrl+D"))
         a.setToolTip("Закладки (Ctrl+D)")
         self.toolbar = tb                       # сюда же — кнопки плагинов (git: pull, push, diff)
+        self.toolbar_end = tb.addWidget(self.statusBar())   # сообщения — справа, после всех кнопок
         self.addToolBar(tb)
+
+    def statusBar(self):
+        """Сообщения показываем на панели инструментов, а не строкой внизу: та появлялась бы с первым
+        сообщением и сдвигала окно. Звать можно как обычно: statusBar().showMessage(текст, мс)."""
+        if not hasattr(self, "_messages"):
+            self._messages = MessageBar(self)
+        return self._messages
 
     # ---------- логика ----------
     def set_active(self, panel):
