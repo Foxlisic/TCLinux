@@ -19,6 +19,7 @@ viewer F3 (api.viewer_command, ViewerContext), a settings window of the plugin (
 «Структура» panel of the viewer: symbols of a file (api.viewer_outline). 8 — database files open as a
 database panel (api.database): the plugin is the driver, the program keeps read-only and the SQL checks.
 9 — music formats for the player in F3 (api.audio): the plugin turns a file into sound (PCM).
+10 — own editors on F4 (api.on_edit), ctx.show_window.
 Plugins written for older versions still load.
 """
 import posixpath
@@ -27,7 +28,7 @@ import traceback
 
 from errors import Cancelled  # noqa: F401 — public: raise/catch it in plugins
 
-API_VERSION = 9
+API_VERSION = 10
 
 # keys the program itself uses — a plugin cannot take them
 RESERVED_KEYS = {
@@ -179,6 +180,7 @@ class PluginAPI:
         self.databases: list[DatabaseFormat] = []
         self.audios: list = []
         self.open_hooks: list[OpenHook] = []
+        self.edit_hooks: list[OpenHook] = []
         self.status_providers: list[StatusProvider] = []
         self.viewer_commands: list[ViewerCommand] = []
         self.outlines: list = []                    # [(suffixes, fn)]
@@ -298,6 +300,18 @@ class PluginAPI:
         if not callable(run):
             raise TypeError("run must be callable")
         self.open_hooks.append(OpenHook(self.plugin_id, _suffixes(suffixes, "on_open"), run))
+
+    def on_edit(self, run, suffixes):
+        """[API 10] Take over F4 (and Shift+F4 after the file is created) for these suffixes.
+
+        run(ctx, path) -> bool: True — handled; False — not ours, the user's text editor opens.
+        path is ALWAYS a local file. From SFTP / an archive it is a temporary copy: just save into the
+        same path, the program notices it and puts the file back. A file made by Shift+F4 is empty.
+        Show your window with ctx.show_window, not modally.
+        """
+        if not callable(run):
+            raise TypeError("run must be callable")
+        self.edit_hooks.append(OpenHook(self.plugin_id, _suffixes(suffixes, "on_edit"), run))
 
     def panel_status(self, compute):
         """[API 3] Marks on items of local panels (colors + tooltip) and a note in the header.
@@ -446,6 +460,11 @@ class Context:
         self._h.active_panel().reload()
         if both:
             self._h.other_panel().reload()
+
+    def show_window(self, window):
+        """[API 10] Show your own top-level window (QWidget without a parent) and keep it alive. When the
+        program exits it calls window.close(): ignore the close event to stay (unsaved changes)."""
+        self._h.show_window(window)
 
     def view_text(self, title: str, text: str, lang: str = ""):
         """[API 3] Show text in the program's viewer (F3 window): command output, a diff, a log.

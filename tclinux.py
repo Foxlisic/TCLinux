@@ -2079,7 +2079,7 @@ class MainWindow(QMainWindow):
         super().changeEvent(e)
 
     def closeEvent(self, e):
-        if not self.finish_console() or not self.finish_remote_edits():
+        if not self.finish_console() or not self.plugins.host.close_windows() or not self.finish_remote_edits():
             e.ignore()
             return
         self.widen(None)                        # иначе запомнили бы ширину спрятанной стороны
@@ -2179,6 +2179,8 @@ class MainWindow(QMainWindow):
     def open_in_editor(self, fs, path):
         if not fs.local:
             self.open_remote(fs, path, editor=True)
+            return
+        if self.plugins.try_edit(self.active, path):        # картинка — в редакторе картинок
             return
         try:
             cmd = editor_command(self.settings, path)

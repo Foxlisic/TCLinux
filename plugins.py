@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
+from shiboken6 import isValid
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMenu, QMessageBox, QPushButton, QVBoxLayout)
 
@@ -42,6 +43,7 @@ class Plugin:
         self.id = os.path.basename(folder)
         self.meta, self.error, self.commands, self.loaded = {}, "", [], False
         self.archives, self.open_hooks, self.status_providers = [], [], []
+        self.edit_hooks = []
         self.databases = []
         self.audios = []
         self.viewer_commands, self.settings_fn = [], None
@@ -122,6 +124,7 @@ class Host:
     def __init__(self, main):
         self.main = main
         self.window = main
+        self.windows = []                                  # окна плагинов (show_window)
 
     def active_panel(self):
         return self.main.active
@@ -134,6 +137,23 @@ class Host:
         if progress:                     # плагину — только begin/progress/cancelled, не весь внутренний ui
             return run_bg(parent, title, lambda ui: fn(Progress(ui)), delay=0.3)
         return run_bg(parent, title, lambda ui: fn(), delay=0.3)
+
+    def show_window(self, w):
+        if w not in self.windows:
+            self.windows.append(w)
+            w.destroyed.connect(lambda *_: self._forget())
+        w.setWindowState(w.windowState() & ~Qt.WindowMinimized)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+
+    def _forget(self):
+        self.windows = [w for w in self.windows if isValid(w)]
+
+    def close_windows(self) -> bool:
+        """Выход из программы: закрыть окна плагинов. False — одно из них осталось (не сохранено)."""
+        self._forget()
+        return all(w.close() for w in list(self.windows) if isValid(w) and w.isVisible())
 
     def open_external(self, path):
         from PySide6.QtCore import QUrl
@@ -257,7 +277,7 @@ class PluginManager:
                 continue
             p.commands = api.commands
             self._add_buttons(p, api.commands)
-            p.archives, p.open_hooks = api.archives, api.open_hooks
+            p.archives, p.open_hooks, p.edit_hooks = api.archives, api.open_hooks, api.edit_hooks
             p.databases = api.databases
             p.audios = api.audios
             p.status_providers = api.status_providers
@@ -420,9 +440,16 @@ class PluginManager:
 
     def try_open(self, panel, path: str) -> bool:
         """Хуки «открыть файл»: True — плагин забрал файл. Упал — ошибка в окно, файл не открываем."""
+        return self._try_hooks("open_hooks", panel, path)
+
+    def try_edit(self, panel, path: str) -> bool:
+        """[API 10] То же для F4; path — всегда файл на диске."""
+        return self._try_hooks("edit_hooks", panel, path)
+
+    def _try_hooks(self, kind, panel, path):
         name = posixpath.basename(path)
         for p in self.plugins:
-            for h in p.open_hooks:
+            for h in getattr(p, kind):
                 if not match_suffix(name, h.suffixes):
                     continue
                 try:
@@ -567,7 +594,8 @@ class PluginManager:
                 text += f"\n    {p.meta['description']}"
             fmts = ([f.title for f in p.archives] + [f"база {f.title}: {' '.join(f.suffixes)}" for f in p.databases]
                     + [f"музыка {f.title}: {' '.join(f.suffixes)}" for f in p.audios]
-                    + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks])
+                    + [f"открытие {', '.join(h.suffixes)}" for h in p.open_hooks]
+                    + [f"F4: {' '.join(h.suffixes)}" for h in p.edit_hooks])
             if fmts:
                 text += "\n    " + "; ".join(fmts)
             if p.outlines:

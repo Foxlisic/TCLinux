@@ -46,7 +46,7 @@ Changes are applied immediately; to reload edited code, untick + OK, tick + OK (
 
 | Field | Required | Rules |
 |---|---|---|
-| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`9` for `audio`, `8` for `database`, `7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
+| `api` | **yes** | integer: the API version the plugin needs — the highest **[API N]** mark you use (`10` for `on_edit` / `show_window`, `9` for `audio`, `8` for `database`, `7` for `viewer_outline`, `6` for `viewer_command` / `settings`, `5` for `toolbar=` / `icon=`, `4` for `menu=` / `context=` / `visible=`, `3` for `panel_status` / `view_text`, `2` for archives / `on_open`, else `1`). A plugin asking for a higher version than the program has is refused with "обнови TCLinux" |
 | `id` | no | if present, must equal the folder name |
 | `name`, `version`, `description`, `author` | no | strings, shown in the plugin manager |
 
@@ -271,6 +271,14 @@ def compute(path):                      # WORKER THREAD; path — a local direct
 Raising `PluginError` shows the message and stops (the file is not opened).
 Use it sparingly: every user expects Enter to "open" a file.
 
+### `api.on_edit(run, suffixes)` — **[API 10]** your own editor on F4
+
+`run(ctx, path) -> bool` is called on F4 (and after Shift+F4 has created the file) instead of the user's
+text editor. `True` — handled; `False` — not ours, the text editor opens. `path` is **always a local file**:
+from SFTP or an archive it is a temporary copy, save into the same path and the program puts it back.
+A file made by Shift+F4 is empty (0 bytes). Show the window with `ctx.show_window(window)`, not modally;
+after saving call `ctx.reload(both=True)`. Reference: `plugins/imageedit/`.
+
 ### `api.viewer_command(id, title, run, suffixes=None, key=None)` — **[API 6]** item in the viewer F3
 
 Adds an item to the **«Файл»** menu of the viewer (F3), after the program's own items.
@@ -379,6 +387,7 @@ use normal Python (`if ctx.is_local: …`), then call `ctx.reload()`.
 | `ctx.run_in_terminal(command, cwd=None, hold=True)` | run the **shell** command in `cwd` (default `ctx.path`) in the program's console — or in a terminal window, if the user chose so in the settings. On an SFTP panel it runs **on that server** over ssh. `hold=True` keeps the terminal window open until Enter and shows the exit code (the console stays anyway). Inside an archive → `PluginError` (check `ctx.kind` first) |
 | `ctx.run_bg(title, fn, progress=False)` | run `fn()` in a background thread with a progress window; returns its result or raises its exception. **[API 2]** `progress=True`: `fn(p)` gets a `Progress`: `p.begin(title, total)`, `p.progress(label, done, total)` (raises `Cancelled` after «Отмена»), `p.cancelled` (bool). Catch `plugin_api.Cancelled` around `run_bg` to treat «Отмена» calmly |
 | `ctx.reload(both=False)` | re-read the active panel; **[API 3]** `both=True` — both panels (after a command that changes files the other panel may show) |
+| `ctx.show_window(window)` | **[API 10]** show your own top-level window and keep it alive; on exit the program calls `window.close()` — ignore the close event to stay (unsaved changes) |
 | `ctx.view_text(title, text, lang="")` | **[API 3]** show text in the program's viewer window (F3): command output, a diff, a log. `lang` — extension for highlighting: `"diff"`, `"json"`, `"py"`… Called from your own modal dialog (`dlg.exec()`), the viewer opens as that dialog's child, so it is usable while the dialog is open |
 
 **Quoting is mandatory.** `command` is a shell string: build it with
