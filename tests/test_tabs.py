@@ -64,6 +64,33 @@ try:
     activate(LS)
     w.op_open_in_tab(other_side=True)            # Ctrl+Shift+↑
     assert w.active is LS.current() and app.focusWidget() is LS.current().tree
+    # закреплённая вкладка: меню, Ctrl+W, средняя кнопка, «Закрыть остальные», запоминается
+    def act(side, i, name):
+        next(a for a in side.tab_menu(i).actions() if a.text() == name).trigger()
+    n, P = RS.bar.count(), RS.panels()[1]
+    act(RS, 1, "Закрепить")
+    assert P.pinned and RS.state()[0][1]["pinned"] is True and "pinned" not in RS.state()[0][0]
+    from settings import clean_tabs
+    assert [t.get("pinned") for t in clean_tabs(RS.state()[0])][:2] == [None, True]
+    px = RS.bar.grab().toImage()
+    r = RS.bar.tabRect(1)
+    assert px.pixelColor(r.x() + 4, r.center().y()).name() == theme.LIGHT["PIN"].lower()
+    assert not next(a for a in RS.tab_menu(1).actions() if a.text() == "Закрыть").isEnabled()
+    click(RS, 1, Qt.MiddleButton)
+    assert RS.bar.count() == n and "закреплена" in w.statusBar().currentMessage()
+    click(RS, 1); w.op_close_tab()
+    assert RS.bar.count() == n and RS.current() is P
+    extra = RS.add_tab(d); RS.add_tab(d)
+    act(RS, RS.index_of(extra), "Закрыть остальные")
+    assert RS.panels() == [P, extra]
+    RS.close_tab(1)
+    assert RS.bar.count() == 1 and RS.bar.isVisible()               # одна, но закреплена — полоса нужна
+    act(RS, 0, "Открепить")
+    assert not P.pinned and not RS.bar.isVisible()
+    while RS.bar.count() < n:
+        RS.add_tab(os.path.join(d, "two"))
+    activate(LS)
+    w.statusBar().clearMessage()
     n = RS.bar.count()
     click(RS, 1, Qt.MiddleButton)                # закрыли вкладку соседней стороны средней кнопкой
     assert RS.bar.count() == n - 1 and w.active is LS.current()

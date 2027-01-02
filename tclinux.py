@@ -18,6 +18,7 @@ import traceback
 import time
 from datetime import datetime
 
+import disks
 import fileops
 import folds
 from console import Console
@@ -54,7 +55,7 @@ from settings import (Settings, clean_bookmarks, clean_tabs, editor_command, ssh
 from settings_dialog import SettingsDialog
 from viewer import ViewerWindow
 
-from PySide6.QtCore import QEvent, QEventLoop, QMimeData, QObject, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QMimeData, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QKeySequence,
                            QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (
@@ -232,6 +233,34 @@ class CursorDelegate(QStyledItemDelegate):
                                  C.MARKED_ON_CURSOR if self.panel.is_active else C.FG_MARKED)
 
 
+_disk_icon = None
+
+
+def disk_icon():
+    """Диск для строки пути: белый контур — строка всегда цветная."""
+    global _disk_icon
+    if _disk_icon is None:
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor("#FFFFFF"), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline([QPoint(6, 36), QPoint(16, 12), QPoint(48, 12), QPoint(58, 36)])
+        p.drawRoundedRect(6, 36, 52, 18, 4, 4)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPoint(46, 45), 4, 4)
+        p.end()
+        _disk_icon = QIcon(pm)
+    return _disk_icon
+
+
+def disk_menu_icon(kind):
+    name, std = {"removable": ("drive-removable-media", QStyle.SP_DriveFDIcon),
+                 "network": ("folder-remote", QStyle.SP_DriveNetIcon)}.get(kind, ("drive-harddisk", QStyle.SP_DriveHDIcon))
+    return QIcon.fromTheme(name, QApplication.style().standardIcon(std))
+
+
 class PathEdit(QLineEdit):
     """Заголовок панели с путём. Выглядит как надпись; клик (или Ctrl+L) — становится полем:
     путь выделен, его можно скопировать (Ctrl+C — в поле ввода это текст) или поправить и нажать Enter. Esc — отмена."""
@@ -244,6 +273,35 @@ class PathEdit(QLineEdit):
         self.setFrame(False)
         self.setFocusPolicy(Qt.ClickFocus)
         self.returnPressed.connect(self._commit)
+        self.a_disks = self.addAction(disk_icon(), QLineEdit.TrailingPosition)
+        self.a_disks.setToolTip("Примонтированные диски")
+        self.a_disks.triggered.connect(self.show_disks)
+
+    def show_disks(self):
+        self.panel.activated.emit(self.panel)
+        menu = self.disks_menu()
+        menu.exec(self.mapToGlobal(QPoint(self.width() - menu.sizeHint().width(), self.height())))   # правым краем под значком
+
+    def disks_menu(self):
+        menu, found = QMenu(self), disks.mounted()
+        here = disks.holding(found, self.panel.path) if self.panel.fs is LOCAL else None
+
+        def text(s):                               # имя и метка — чужие: табуляция или «&» не должны испортить меню
+            return re.sub(r"[\x00-\x1f]", " ", s).replace("&", "&&")
+        for i, d in enumerate(found):
+            where = "" if d.path.rsplit("/", 1)[-1] == d.name else f"   {text(d.path)}"
+            size = f"\t{fmt_bytes(d.free)} свободно из {fmt_bytes(d.total)}" if d.total else "\tсеть" if d.kind == "network" else ""
+            a = menu.addAction(disk_menu_icon(d.kind), (f"&{i + 1}  " if i < 9 else "    ") + text(d.name) + where + size)
+            a.setToolTip(d.path)
+            a.triggered.connect(lambda _=False, p=d.path: self._go_disk(p))
+            if d is here:                          # диск, на котором стоим, — жирным
+                menu.setDefaultAction(a)
+        return menu
+
+    def _go_disk(self, path):
+        self.panel.load(path, fs=LOCAL)            # и с сервера, и из архива — на свой диск
+        if self.panel.isVisible():
+            self.panel.tree.setFocus()
 
     def show_path(self):
         """Путь панели + заметка плагина («main ↑2») — только для показа, не для правки."""
@@ -254,6 +312,7 @@ class PathEdit(QLineEdit):
 
     def start_edit(self):
         self.editing = True
+        self.a_disks.setVisible(False)             # значок белый, а поле в правке — нет
         self.setText(self.panel.uri())             # править — только путь, без заметки
         self.setReadOnly(False)
         self.panel._update_header()
@@ -264,6 +323,7 @@ class PathEdit(QLineEdit):
         if not self.editing:
             return
         self.editing = False
+        self.a_disks.setVisible(True)
         self.setReadOnly(True)
         self.show_path()
         self.panel._update_header()
@@ -332,6 +392,7 @@ class FilePanel(QFrame):
         self.icons = icons
         self.tab_name = ""                 # "" — имя вкладки по каталогу
         self.side = None                   # PanelSide, в которой живёт панель
+        self.pinned = False                # вкладка закреплена: случайно не закрыть
         self.folds = []                    # свёрнутое в этом каталоге: [(имя, [файлы])]
         self.fold = ""                     # показываем только эту группу ("" — каталог целиком)
 
@@ -1421,6 +1482,9 @@ class TabBar(QTabBar):
             elif panel is not None and not panel.fs.local:
                 bg = {"db": C.DB_TAB_BG, "arc": C.ARC_TAB_BG, "list": C.LIST_TAB_BG}.get(scheme(panel.fs), C.REMOTE_TAB_BG)
                 p.fillRect(self.tabRect(i).adjusted(1, 2, -1, 0), bg)
+            if panel is not None and panel.pinned:
+                r = self.tabRect(i)
+                p.fillRect(QRect(r.x() + 3, r.y() + 5, 3, r.height() - 8), C.PIN)
         p.end()
 
     def _paint_console(self, p, i):
@@ -1506,7 +1570,7 @@ class PanelSide(QWidget):
             self.bar.setCurrentIndex(i)
             if self.stack.currentWidget() is not p:   # первая вкладка: сигнал пришёл до setTabData
                 self._on_current(i)
-        self.bar.setVisible(self.bar.count() > 1)       # как в TC: одна вкладка — полосы нет
+        self._show_bar()
         return p
 
     def close_tab(self, i, ask=True):
@@ -1519,17 +1583,34 @@ class PanelSide(QWidget):
         self.stack.removeWidget(p)
         p.dispose()
         p.deleteLater()
-        self.bar.setVisible(self.bar.count() > 1)
+        self._show_bar()
         if scheme(p.fs) in ("arc", "list") or getattr(p.fs, "file_db", False):
             QTimer.singleShot(0, self.main.gc_archives)
         root = server_of(p.fs)
         if root is not None:                            # последняя вкладка сервера — отключиться
             QTimer.singleShot(0, lambda: self.main.release_server(root))
 
+    def _show_bar(self):
+        """Как в TC: одна вкладка — полосы нет. Закреплённой полоса нужна и одной: иначе её не открепить."""
+        self.bar.setVisible(self.bar.count() > 1 or any(p is not None and p.pinned for p in self.panels()))
+
+    def pin(self, i, on):
+        self.bar.tabData(i).pinned = on
+        self._show_bar()
+        self.bar.update()
+
+    def held(self, i) -> bool:
+        """Закреплённую вкладку закрывает только сама программа (сервер отключён, оболочка вышла)."""
+        if i < 0 or not self.bar.tabData(i).pinned:
+            return False
+        self.main.statusBar().showMessage("Вкладка закреплена. Открепить — правой кнопкой по ней", 5000)
+        return True
+
     def close_others(self, i):
         keep = self.bar.tabData(i)
         for j in reversed(range(self.bar.count())):
-            if self.bar.tabData(j) is not keep:
+            p = self.bar.tabData(j)
+            if p is not keep and not p.pinned:
                 self.close_tab(j)
 
     def step(self, delta):
@@ -1562,7 +1643,7 @@ class PanelSide(QWidget):
                 return ofs.uri(posixpath.dirname(opath))
             return p.uri()
         return [{"path": where(p), "name": p.tab_name, **({"console": True} if isinstance(p, ConsolePanel) else {}),
-                 **({"fold": p.fold} if p.fold else {})}
+                 **({"fold": p.fold} if p.fold else {}), **({"pinned": True} if p.pinned else {})}
                 for p in self.panels()], self.bar.currentIndex()
 
     # ---------- внутреннее ----------
@@ -1596,19 +1677,25 @@ class PanelSide(QWidget):
 
     def _menu(self, pos):
         i = self.bar.tabAt(pos)
-        if i < 0:
-            return
-        menu = QMenu(self)
+        if i >= 0:
+            self.tab_menu(i).exec(self.bar.mapToGlobal(pos))
+
+    def tab_menu(self, i):
+        menu, pinned = QMenu(self), self.bar.tabData(i).pinned
+        menu.addAction("Открепить" if pinned else "Закрепить", lambda: self.pin(i, not pinned))
         menu.addAction("Переименовать…", lambda: self.rename_tab(i))
         menu.addSeparator()
-        menu.addAction("Закрыть", lambda: self.close_tab(i)).setEnabled(self.bar.count() > 1)
-        menu.addAction("Закрыть остальные", lambda: self.close_others(i)).setEnabled(self.bar.count() > 1)
-        menu.exec(self.bar.mapToGlobal(pos))
+        menu.addAction("Закрыть", lambda: self.close_tab(i)).setEnabled(self.bar.count() > 1 and not pinned)
+        menu.addAction("Закрыть остальные", lambda: self.close_others(i)).setEnabled(
+            any(j != i and not p.pinned for j, p in enumerate(self.panels())))
+        return menu
 
     def eventFilter(self, obj, ev):
         # средняя кнопка мыши закрывает вкладку, как в браузере
         if obj is self.bar and ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.MiddleButton:
-            self.close_tab(self.bar.tabAt(ev.position().toPoint()))
+            i = self.bar.tabAt(ev.position().toPoint())
+            if not self.held(i):
+                self.close_tab(i)
             return True
         # Клик по вкладке активирует эту сторону. Делаем это по нажатию, до переключения: дальше
         # _on_current увидит, что сторона активна, и переведёт фокус на новую вкладку. В самом
@@ -1691,6 +1778,8 @@ class MainWindow(QMainWindow):
                 p = side.add_tab(t["path"], t["name"], activate=False, console=t.get("console", False))
                 if t.get("fold"):
                     p.load(p.path, fold=t["fold"])
+                if t.get("pinned"):
+                    side.pin(side.index_of(p), True)
             cur = tabs.get(f"{key}_current", 0) if not cli else 0
             side.bar.setCurrentIndex(min(max(cur, 0), side.bar.count() - 1))
 
@@ -2450,7 +2539,7 @@ class MainWindow(QMainWindow):
         """Ctrl+W. Последнюю вкладку стороны закрыть нельзя, но если она на сервере или в базе — выходим
         в домашний каталог, из архива, списка или файла базы — туда, где он лежит. На диске — ничего."""
         p, side = self.active, self.active.side
-        if not p.may_close():
+        if side.held(side.index_of(p)) or not p.may_close():
             return
         if side.bar.count() == 1 and isinstance(p, ConsolePanel):
             side.add_tab(p.path, "", fs=p.fs)               # последняя — на её месте её каталог

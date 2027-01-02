@@ -139,7 +139,8 @@ def _clean(items) -> list[dict]:
 
 
 def clean_tabs(items) -> list[dict]:
-    """Вкладки; console — вкладка-консоль в этом каталоге; fold — открыта группа свёрнутых файлов."""
+    """Вкладки; console — вкладка-консоль в этом каталоге; fold — открыта группа свёрнутых файлов;
+    pinned — закреплена."""
     res = _clean(items)
     src = [it for it in items if isinstance(it, dict) and isinstance(it.get("path"), str) and it["path"]] \
         if isinstance(items, list) else []
@@ -148,6 +149,8 @@ def clean_tabs(items) -> list[dict]:
             t["console"] = True
         if isinstance(it.get("fold"), str) and it["fold"]:
             t["fold"] = it["fold"]
+        if it.get("pinned") is True:
+            t["pinned"] = True
     return res
 
 
