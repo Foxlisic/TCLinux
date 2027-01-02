@@ -173,6 +173,61 @@ try:
     key(e, Qt.Key_Return)
     assert c.copied().pixelColor(90, 30).name() == "#ff0000"
 
+    # ---------- надпись ----------
+    def click(e, x, y):
+        v = c.to_view(QRect(x, y, 1, 1)).topLeft().toPoint()
+        QTest.mouseClick(c.viewport(), Qt.LeftButton, N, v)
+        c.viewport().grab()
+    before = c.state
+    key(e, Qt.Key_3)
+    click(e, 20, 20)
+    assert c.input is not None and not c.text_changed()
+    QTest.keyClicks(c.input, "12 Ab")                              # цифры — в текст, а не смена инструмента
+    assert c.tool == "text" and e.dirty() and e.a_save.isEnabled()
+    QTest.keyClick(c.input, Qt.Key_Return, S)
+    QTest.keyClicks(c.input, "z")
+    QTest.keyClick(c.input, Qt.Key_Return)
+    t = c.state.items[-1]
+    assert c.input is None and t.text == "12 Ab\nz" and len(c.state.items) == 3 and e.isVisible()
+    assert c.state.image.rect().contains(t.rect().toRect()) or t.pos.y() == 0
+    im = c.copied()
+    assert any(im.pixelColor(x, y).name() == "#ff0000" for x in range(20, 50) for y in range(im.height() // 2))
+    old = t.pos
+    r = t.rect().center().toPoint()
+    drag(e, r.x(), r.y(), r.x() + 20, r.y())                       # подвинуть — один шаг отмены
+    assert c.state.items[-1].pos.x() == old.x() + 20
+    key(e, Qt.Key_Z, K)
+    assert c.state.items[-1].pos == old
+    drag(e, r.x(), r.y(), r.x() + 20, r.y(), release=False)        # передумал двигать
+    key(e, Qt.Key_Escape)
+    QTest.mouseRelease(c.viewport(), Qt.LeftButton)
+    assert c.state.items[-1].pos == old and c.input is None
+    click(e, r.x(), r.y())                                         # исправить
+    assert c.input.toPlainText() == "12 Ab\nz"
+    e.set_color(QColor("#00FF00"))
+    QTest.keyClicks(c.input, "ok")
+    click(e, 140, 40)                                              # щелчок мимо — готово, новая не начата
+    assert c.input is None and (c.state.items[-1].text, c.state.items[-1].color.name()) == ("ok", "#00ff00")
+    n = len(c.states)
+    r = c.state.items[-1].rect().center().toPoint()
+    click(e, r.x(), r.y())
+    QTest.keyClicks(c.input, "zzz")
+    QTest.keyClick(c.input, Qt.Key_Escape)                         # Esc — как было, окно открыто
+    assert c.input is None and c.state.items[-1].text == "ok" and len(c.states) == n and e.isVisible()
+    click(e, r.x(), r.y())
+    QTest.keyClick(c.input, Qt.Key_Delete)
+    QTest.keyClick(c.input, Qt.Key_Return)                         # стёрли текст — надписи нет
+    assert len(c.state.items) == 2
+    click(e, 20, 20)
+    QTest.keyClicks(c.input, "WWWWWWWWWW")
+    c.zoom(1.25); c.viewport().grab()
+    e.a_select.trigger()                                           # смена инструмента набранное не теряет
+    assert c.input is None and c.state.items[-1].text.startswith("WWW") and c.state.items[-1].pos.x() >= 0
+    while c.state is not before:
+        c.undo()
+    e.set_color(QColor("#FF0000"))
+    c.zoom(1)
+
     # ---------- буфер обмена ----------
     key(e, Qt.Key_C, K)
     assert app.clipboard().image().size() == c.state.image.size()
@@ -208,6 +263,16 @@ try:
     key(e, Qt.Key_V, K)
     assert len(c.states) == n
 
+    # сохранить, не закончив печатать, — надпись в файле
+    app.clipboard().clear()
+    key(e, Qt.Key_3)
+    click(e, 200, 30)
+    QTest.keyClicks(c.input, "Q")
+    QTest.keyClick(c.input, Qt.Key_S, K)
+    assert c.input is None and c.state.items[-1].text == "Q" and not e.dirty()
+    key(e, Qt.Key_1)
+    drag(e, 5, 5, 40, 20)
+    key(e, Qt.Key_Return)
     # файл тем временем изменили — вопрос; «Нет» — не тронут
     picture(50, 50).save(P("a.png"))
     answer[0] = QMessageBox.No

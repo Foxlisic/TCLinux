@@ -146,13 +146,15 @@ class EditorWindow(QMainWindow):
         self.a_select = self._act("Выделить", lambda: c.set_tool("select"), ["1"], "Выделить область мышью", b)
         self.a_arrow = self._act("Стрелка", lambda: c.set_tool("arrow"), ["2"],
                                  "Тянуть от хвоста к острию; с Shift — ровно", b)
-        for a in (self.a_select, self.a_arrow):
+        self.a_text = self._act("Надпись", lambda: c.set_tool("text"), ["3"],
+                                "Щёлкнуть по месту и печатать; готовую — подвинуть мышью или щёлкнуть и исправить", b)
+        for a in (self.a_select, self.a_arrow, self.a_text):
             a.setCheckable(True)
             group.addAction(a)
         self.a_select.setChecked(True)
         self.b_color = QToolButton()
         self.b_color.setPopupMode(QToolButton.InstantPopup)
-        self.b_color.setToolTip("Цвет стрелки")
+        self.b_color.setToolTip("Цвет стрелки и надписи")
         m = QMenu(self)
         for name, color in COLORS:
             m.addAction(self._swatch(QColor(color)), name, lambda color=color: self.set_color(QColor(color)))
@@ -161,7 +163,7 @@ class EditorWindow(QMainWindow):
         b.addWidget(self.b_color)
         self.set_color(c.color)
         self.w_width = QComboBox()
-        self.w_width.setToolTip("Толщина стрелки — относительно размера картинки")
+        self.w_width.setToolTip("Толщина стрелки и размер надписи — относительно размера картинки")
         self.w_width.setFocusPolicy(Qt.NoFocus)
         for name, k in WIDTHS:
             self.w_width.addItem(name, k)
@@ -195,15 +197,17 @@ class EditorWindow(QMainWindow):
     def set_color(self, color):
         self.canvas.color = color
         self.b_color.setIcon(self._swatch(color))
+        self.canvas.restyle()
         self.ctx.set("color", color.name())
 
     def _other_color(self):
-        color = QColorDialog.getColor(self.canvas.color, self, "Цвет стрелки")
+        color = QColorDialog.getColor(self.canvas.color, self, "Цвет стрелки и надписи")
         if color.isValid():
             self.set_color(color)
 
     def _set_width(self, *_):
         self.canvas.thickness = self.w_width.currentData()
+        self.canvas.restyle()
         self.ctx.set("width", self.w_width.currentText())
 
     def _select_all(self):
@@ -217,7 +221,7 @@ class EditorWindow(QMainWindow):
 
     # ---------- состояние ----------
     def dirty(self):
-        return self.canvas.state is not self.saved
+        return self.canvas.state is not self.saved or self.canvas.text_changed()
 
     def sync(self):
         c = self.canvas
@@ -227,7 +231,7 @@ class EditorWindow(QMainWindow):
         self.a_save.setEnabled(self.dirty())
         self.a_crop.setEnabled(c.active or not sel.isEmpty())
         self.a_copy.setEnabled(not img.isNull())
-        self.a_undo.setEnabled(c.at > 0)
+        self.a_undo.setEnabled(c.at > 0 or c.input is not None)
         self.a_redo.setEnabled(c.at + 1 < len(c.states))
         text = "" if img.isNull() else f"{img.width()} × {img.height()}   {round(c.current_scale() * 100)}%"
         if not sel.isEmpty():
@@ -246,6 +250,7 @@ class EditorWindow(QMainWindow):
             self.canvas.crop()
 
     def copy(self):
+        self.canvas.finish_text()
         img = self.canvas.copied()
         if not img.isNull():
             QApplication.clipboard().setImage(img)
@@ -276,6 +281,7 @@ class EditorWindow(QMainWindow):
 
     # ---------- сохранение ----------
     def save(self) -> bool:
+        self.canvas.finish_text()
         if not self.dirty():
             return True
         if self.canvas.state.image.isNull():
@@ -303,6 +309,7 @@ class EditorWindow(QMainWindow):
         return d.selectedFiles()[0] if d.exec() and d.selectedFiles() else None
 
     def save_as(self) -> bool:
+        self.canvas.finish_text()
         if self.canvas.state.image.isNull():
             self.say("Картинка пустая — сохранять нечего")
             return False
@@ -340,6 +347,7 @@ class EditorWindow(QMainWindow):
         return True
 
     def closeEvent(self, e):
+        self.canvas.finish_text()
         if self.dirty() and not self.canvas.state.image.isNull():
             b = QMessageBox.question(self, "Редактор картинок", f"Сохранить изменения в «{os.path.basename(self.path)}»?",
                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)

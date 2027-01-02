@@ -1,4 +1,4 @@
-"""Холст: картинка, поверх неё стрелки и вставленные куски, выделение; отмена, масштаб, мышь.
+"""Холст: картинка, поверх неё стрелки, надписи и вставленные куски, выделение; отмена, масштаб, мышь.
 
 Состояние — неизменяемая пара (картинка, предметы): «отменить» просто возвращает прежнюю. Предметы впечатываются
 в картинку только при сохранении и копировании, поэтому стрелка не стоит копии фотографии.
@@ -7,8 +7,9 @@ import math
 from typing import NamedTuple
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPalette, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QAbstractScrollArea
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+                           QPolygonF)
+from PySide6.QtWidgets import QAbstractScrollArea, QFrame, QPlainTextEdit
 
 UNDO_BYTES = 1 << 30                         # картинки в истории отмены — не больше 1 ГБ
 UNDO_STEPS = 200
@@ -61,6 +62,81 @@ class Piece(NamedTuple):
         p.drawImage(QRect(self.pos, self.image.size()), self.image)
 
 
+def contrast(color):
+    """Белый или чёрный — что виднее рядом с color."""
+    r, g, b = color.red(), color.green(), color.blue()
+    return QColor("#FFFFFF" if 0.299 * r + 0.587 * g + 0.114 * b < 150 else "#000000")
+
+
+def text_font(size):
+    f = QFont()
+    f.setBold(True)
+    f.setPixelSize(max(1, round(size)))
+    return f
+
+
+class Text(NamedTuple):
+    """Надпись: цветная, с тонкой обводкой — читается на любом фоне."""
+    text: str
+    pos: QPointF                             # левый верхний угол
+    color: QColor
+    size: int                                # высота шрифта в пикселях картинки
+
+    def moved(self, dx, dy):
+        return self._replace(pos=self.pos + QPointF(dx, dy))
+
+    def rect(self):
+        m, lines = QFontMetricsF(text_font(self.size)), self.text.split("\n")
+        return QRectF(self.pos.x(), self.pos.y(), max(m.horizontalAdvance(x) for x in lines), m.lineSpacing() * len(lines))
+
+    def inside(self, area):
+        """Та же надпись, сдвинутая так, чтобы не вылезать за картинку (не помещается — от левого верхнего края)."""
+        r = self.rect()
+        return self._replace(pos=QPointF(max(0.0, min(r.x(), area.width() - r.width())),
+                                         max(0.0, min(r.y(), area.height() - r.height()))))
+
+    def paint(self, p):
+        font = text_font(self.size)
+        m, path = QFontMetricsF(font), QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        for i, line in enumerate(self.text.split("\n")):
+            path.addText(self.pos.x(), self.pos.y() + m.ascent() + i * m.lineSpacing(), font, line)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.strokePath(path, QPen(contrast(self.color), max(1.5, self.size / 7), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.fillPath(path, self.color)
+
+
+class TextInput(QPlainTextEdit):
+    """Поле прямо на картинке, пока надпись набирают. Enter — готово, Shift+Enter — новая строка, Esc — бросить."""
+    done = Signal(bool)                      # True — оставить
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        self.setTabChangesFocus(True)
+
+    def event(self, e):
+        if e.type() == e.Type.ShortcutOverride and e.key() == Qt.Key_Escape:
+            e.accept()                       # иначе Esc закрыл бы окно
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.done.emit(False)
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter) and not e.modifiers() & Qt.ShiftModifier:
+            self.done.emit(True)
+        else:
+            super().keyPressEvent(e)
+
+    def wheelEvent(self, e):
+        e.ignore()                           # прокрутка и масштаб — картинке
+
+
 class State(NamedTuple):
     image: QImage
     items: tuple = ()
@@ -95,12 +171,15 @@ class Canvas(QAbstractScrollArea):
         super().__init__(parent)
         self.states, self.at = [State(image)], 0
         self.sel = QRect()
-        self.tool = "select"                 # или "arrow"
+        self.tool = "select"                 # или "arrow", "text"
         self.color, self.thickness = QColor("#E53935"), 2.0
         self.active = False                  # последний предмет — вставка, её можно двигать
         self.fit, self.scale = True, 1.0
         self._drag = None                    # (что делаем, точка начала, что было)
         self._preview = None                 # стрелка, которую сейчас тянут
+        self.input = None                    # TextInput, пока набирают надпись
+        self._typed = None                   # какой она будет: Text
+        self._hit = None                     # номер надписи, которую правят или двигают; None — новая
         self._small = (None, None)           # уменьшенная картинка под нынешний масштаб
         self.setFocusPolicy(Qt.StrongFocus)
         self.viewport().setMouseTracking(True)
@@ -127,6 +206,9 @@ class Canvas(QAbstractScrollArea):
         return sum(seen.values())
 
     def undo(self, step=-1):
+        if self.input is not None:           # набираемое — ещё не шаг истории
+            self.finish_text(False)
+            return
         if self._drag is None and 0 <= self.at + step < len(self.states):
             self.at += step
             self.active = False
@@ -139,6 +221,7 @@ class Canvas(QAbstractScrollArea):
 
     # ---------- действия ----------
     def set_tool(self, tool):
+        self.finish_text()
         self.tool, self.active = tool, False
         if tool != "select":
             self.sel = QRect()
@@ -186,6 +269,9 @@ class Canvas(QAbstractScrollArea):
 
     def cancel(self):
         """Esc: бросить начатое, убрать вставку или выделение. False — убирать было нечего."""
+        if self.input is not None:
+            self.finish_text(False)
+            return True
         if self._drag is not None:
             kind, _start, was = self._drag
             self._drag = self._preview = None
@@ -193,6 +279,9 @@ class Canvas(QAbstractScrollArea):
                 self.sel = was
             elif kind == "piece":
                 self.states[self.at] = was
+            elif kind == "text" and self.state is not was:       # сдвиг уже записан шагом — убрать его
+                self.undo()
+                del self.states[self.at + 1:]
         elif self.active:
             self.undo()
         elif not self.sel.isEmpty():
@@ -206,6 +295,80 @@ class Canvas(QAbstractScrollArea):
         """Толщина — от размера картинки: на снимке с телефона и на скриншоте стрелка выглядит одинаково."""
         s = self.state.image.size()
         return max(1.5, max(s.width(), s.height()) / 400) * self.thickness
+
+    # ---------- надпись ----------
+    def text_size(self):
+        return max(11, round(self.arrow_width() * 5))
+
+    def _text_at(self, pos):
+        """Номер верхней надписи под мышью или None."""
+        for i in range(len(self.state.items) - 1, -1, -1):
+            it = self.state.items[i]
+            if isinstance(it, Text) and self.to_view(it.rect()).adjusted(-3, -3, 3, 3).contains(pos):
+                return i
+        return None
+
+    def edit_text(self, item, index=None):
+        """Открыть поле ввода: index — номер готовой надписи, None — новая."""
+        self._typed, self._hit = item, index
+        self.input = f = TextInput(self.viewport())
+        f.setPlainText(item.text)
+        f.selectAll()
+        f.textChanged.connect(self._typing)
+        f.done.connect(self.finish_text)
+        self._place_input()
+        f.show()
+        f.setFocus()
+        self._update()
+
+    def _typing(self):
+        self._typed = self._typed._replace(text=self.input.toPlainText())
+        self._place_input()
+        self.changed.emit()
+
+    def _place_input(self):
+        if self.input is None:
+            return
+        t, k = self._typed.inside(self.state.image.rect()), self.current_scale()
+        c, back = t.color, contrast(t.color)
+        self.input.setFont(text_font(t.size * k))
+        self.input.setStyleSheet(f"QPlainTextEdit {{ color: {c.name()}; background: rgba({back.red()}, {back.green()}, "
+                                 f"{back.blue()}, 200); }}")
+        r, m = self.to_view(t.rect()), QFontMetricsF(self.input.font())
+        width = max(m.horizontalAdvance(x) for x in t.text.split("\n"))
+        self.input.setGeometry(round(r.x()), round(r.y()), math.ceil(width + m.averageCharWidth() + 4),
+                               math.ceil(m.lineSpacing() * (t.text.count("\n") + 1) + 3))
+
+    def restyle(self):
+        """Сменили цвет или размер — у набираемой надписи тоже."""
+        if self.input is not None:
+            self._typed = self._typed._replace(color=self.color, size=self.text_size())
+            self._place_input()
+
+    def text_changed(self):
+        """Набрано то, чего ещё нет в картинке?"""
+        if self.input is None:
+            return False
+        if self._hit is None:
+            return bool(self._typed.text.strip())
+        return self._typed != self.state.items[self._hit]
+
+    def finish_text(self, keep=True):
+        if self.input is None:
+            return
+        keep = keep and self.text_changed()
+        f, self.input = self.input, None
+        f.hide()
+        f.deleteLater()
+        items = list(self.state.items)
+        if keep:
+            new = [self._typed.inside(self.state.image.rect())] if self._typed.text.strip() else []    # стёрли весь текст — убрать
+            at = len(items) if self._hit is None else self._hit
+            items[at:at + 1] = new
+            self.push(self.state._replace(items=tuple(items)))
+        self._typed = self._hit = None
+        self.setFocus()
+        self._update()
 
     # ---------- координаты и масштаб ----------
     def current_scale(self):
@@ -248,7 +411,12 @@ class Canvas(QAbstractScrollArea):
             bar.setRange(0, max(0, math.ceil(total - page - 0.01)))
             bar.setPageStep(page)
             bar.setSingleStep(max(16, page // 20))
+        self._place_input()
         vp.update()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._place_input()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -282,8 +450,9 @@ class Canvas(QAbstractScrollArea):
         p.translate(o)
         p.scale(k, k)
         p.setRenderHint(QPainter.SmoothPixmapTransform, k < 4)
-        for it in (*self.state.items, *([self._preview] if self._preview else [])):
-            it.paint(p)
+        for i, it in enumerate((*self.state.items, *([self._preview] if self._preview else []))):
+            if self.input is None or i != self._hit:         # правимую надпись показывает поле ввода
+                it.paint(p)
         p.restore()
         if self.active:
             self._frame(p, self.to_view(self.state.items[-1].rect()))
@@ -343,6 +512,9 @@ class Canvas(QAbstractScrollArea):
 
     def _cursor(self, pos):
         e = self._edge(pos)
+        if self.tool == "text" and not self._on_piece(pos):
+            self.viewport().setCursor(Qt.IBeamCursor if self._text_at(pos) is None else Qt.SizeAllCursor)
+            return
         shape = Qt.SizeAllCursor if self._on_piece(pos) or e == "move" else {
             "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor, "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
             "lt": Qt.SizeFDiagCursor, "rb": Qt.SizeFDiagCursor, "rt": Qt.SizeBDiagCursor,
@@ -361,6 +533,13 @@ class Canvas(QAbstractScrollArea):
                 self._drag = ("piece", pos, self.state)
                 return
             self.active = False
+            if self.tool == "text":
+                if self.input is not None:   # щелчок мимо — надпись готова
+                    self.finish_text()
+                    return
+                self._hit = self._text_at(pos)
+                self._drag = ("text", pos, self.state)
+                return
             if self.tool == "arrow":
                 self._drag = ("arrow", pos, None)
                 return
@@ -384,6 +563,16 @@ class Canvas(QAbstractScrollArea):
         elif kind == "piece":
             self.states[self.at] = was._replace(items=(*was.items[:-1], was.items[-1].moved(dx, dy)))
             self.viewport().update()
+        elif kind == "text":
+            if self._hit is not None and (self.state is not was or (pos - start).manhattanLength() > 4):
+                items = list(was.items)
+                items[self._hit] = items[self._hit].moved(dx, dy)
+                new = was._replace(items=tuple(items))
+                if self.state is was:
+                    self.push(new)
+                else:
+                    self.states[self.at] = new
+                self.viewport().update()
         elif kind == "arrow":
             if e.modifiers() & Qt.ShiftModifier:             # ровно по горизонтали, вертикали или диагонали
                 n, t = math.hypot(b.x() - a.x(), b.y() - a.y()), math.atan2(b.y() - a.y(), b.x() - a.x())
@@ -409,11 +598,19 @@ class Canvas(QAbstractScrollArea):
     def mouseReleaseEvent(self, e):
         if self._drag is None or e.button() != (Qt.MiddleButton if self._drag[0] == "pan" else Qt.LeftButton):
             return
-        kind, self._drag = self._drag[0], None
+        (kind, start, was), self._drag = self._drag, None
         arrow, self._preview = self._preview, None
         if kind == "arrow" and arrow:
             s = self.state
             self.push(s._replace(items=(*s.items, arrow)))
+        if kind == "text" and self.state is was:             # щелчок: новая надпись или правка готовой
+            if self._hit is not None:
+                self.edit_text(was.items[self._hit], self._hit)
+            else:
+                size, at = self.text_size(), self.to_image(start)
+                self.edit_text(Text("", at - QPointF(0, size * 0.6), self.color, size))
+            return
+        self._hit = None
         self._cursor(e.position())
         self._update()
 
