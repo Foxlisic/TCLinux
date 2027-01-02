@@ -294,6 +294,30 @@ class PathEdit(QLineEdit):
         self.stop_edit(back_to_list=False)     # ушли мышкой куда-то ещё — просто вернуть путь
 
 
+class SortHeader(QHeaderView):
+    """Заголовки колонок; та, по которой отсортировано, слегка утоплена."""
+
+    def __init__(self, parent):
+        super().__init__(Qt.Horizontal, parent)
+        self.setSectionsMovable(True)                       # как у заголовка QTreeView по умолчанию
+        self.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+    def paintSection(self, painter, rect, index):
+        painter.save()
+        super().paintSection(painter, rect, index)
+        painter.restore()
+        if not self.isSortIndicatorShown() or index != self.sortIndicatorSection():
+            return
+        r = rect.adjusted(0, 0, -1, -1)
+        painter.fillRect(rect, C.SORT_BG)
+        painter.setPen(C.SORT_SHADOW)
+        painter.drawLine(r.topLeft(), r.topRight())
+        painter.drawLine(r.topLeft(), r.bottomLeft())
+        painter.setPen(C.SORT_LIGHT)
+        painter.drawLine(r.bottomLeft(), r.bottomRight())
+        painter.drawLine(r.topRight(), r.bottomRight())
+
+
 class FilePanel(QFrame):
     activated = Signal(object)       # панель получила фокус
     path_changed = Signal(str)
@@ -314,6 +338,7 @@ class FilePanel(QFrame):
         self.header = PathEdit(self)
 
         self.tree = QTreeWidget()
+        self.tree.setHeader(SortHeader(self.tree))
         self.tree.setColumnCount(5)
         self.tree.setHeaderLabels(["Имя", "Тип", "Размер", "Дата", "Атрибуты"])
         self.tree.setRootIsDecorated(False)
@@ -915,8 +940,8 @@ class FilePanel(QFrame):
                 return True
             k = ev.key()
             ctrl = bool(ev.modifiers() & Qt.ControlModifier)
-            if k in (Qt.Key_Left, Qt.Key_Right) and ev.modifiers() & ~Qt.KeypadModifier == Qt.ControlModifier:
-                self.side.step(1 if k == Qt.Key_Right else -1)   # Ctrl+←/→ — по вкладкам
+            if k in (Qt.Key_Left, Qt.Key_Right) and ev.modifiers() & ~Qt.KeypadModifier == Qt.AltModifier:
+                self.side.step(1 if k == Qt.Key_Right else -1)   # Alt+←/→ — по вкладкам
                 return True
             if k == Qt.Key_Tab and ctrl:         # следующая вкладка
                 self.side.step(1)
@@ -2185,7 +2210,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "TCLinux", f"Не удалось открыть терминал:\n{getattr(e, 'strerror', None) or e}\n\n"
                                 "Укажи терминал в Конфигурация → Настройки.")
 
-    # ---------- консоль: Ctrl+O — вкладкой, Ctrl+Shift+O — вместо панелей ----------
+    # ---------- консоль: Ctrl+O — вкладкой соседней панели, Ctrl+Shift+O — вместо панелей ----------
     def console_shown(self):
         return self.console is not None and self.stack.currentWidget() is self.console
 
@@ -2309,11 +2334,13 @@ class MainWindow(QMainWindow):
                                          (" — Ctrl+Shift+O" if console is self.console else ""), 15000)
 
     def op_console_tab(self):
-        """Ctrl+O: консоль вкладкой этой стороны, в каталоге активной панели; панель на сервере — там же, по ssh.
-        Свободная вкладка-консоль того же места рядом уже есть — переходим в неё; из самой консоли — новая."""
+        """Ctrl+O: консоль вкладкой соседней панели (файлы остаются видны), в каталоге активной; панель на
+        сервере — там же, по ssh. Свободная вкладка-консоль того же места там уже есть — переходим в неё.
+        Из самой консоли (через меню: Ctrl+O там — программе) — ещё одна рядом с ней: в соседней панели файлы."""
         if self.console_shown():
             self.hide_console()
-        a, side = self.active, self.active.side
+        a = self.active
+        side = self.rside if a.side is self.lside else self.lside
         fs, here = (a.fs, a.path) if scheme(a.fs) == "sftp" else (LOCAL, self._local_dir(a))
         if here is None:                                # архив, список, база — консоль там, где они лежат
             root = a.fs
@@ -2321,13 +2348,19 @@ class MainWindow(QMainWindow):
                 here, root = posixpath.dirname(root.outer_path), root.outer_fs
             fs = root if scheme(root) == "sftp" or root is LOCAL else LOCAL
             here = here or os.path.expanduser("~")
-        if not isinstance(a, ConsolePanel):
-            for p in side.panels():
-                if isinstance(p, ConsolePanel) and p.fs is fs and p.console.available():
-                    side.bar.setCurrentIndex(side.index_of(p))
-                    p.load(here, fs=fs)
-                    return
-        side.add_tab(here, "", index=side.bar.currentIndex() + 1, fs=fs, console=True)
+        p = None
+        if isinstance(a, ConsolePanel):
+            side = a.side
+        else:
+            p = next((p for p in (side.current(), *side.panels())
+                      if isinstance(p, ConsolePanel) and p.fs is fs and p.console.available()), None)
+        if p is not None:
+            side.bar.setCurrentIndex(side.index_of(p))
+            p.load(here, fs=fs)
+        else:
+            p = side.add_tab(here, "", index=side.bar.currentIndex() + 1, fs=fs, console=True)
+        self.set_active(p)
+        p.tree.setFocus()
 
     def run_in_console(self, fs, cwd, command) -> bool:
         """Команда плагина (make, git pull) — в консоли. Где: в той, что перед глазами; иначе в свободной вкладке

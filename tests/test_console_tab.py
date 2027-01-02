@@ -54,7 +54,7 @@ try:
     L, R = LS.current(), RS.current()
     w.set_active(L)
     L.tree.setFocus()
-    N, S, K = Qt.NoModifier, Qt.ShiftModifier, Qt.ControlModifier
+    N, S, K, A = Qt.NoModifier, Qt.ShiftModifier, Qt.ControlModifier, Qt.AltModifier
 
     def wait(ms):
         loop = QEventLoop()
@@ -79,7 +79,26 @@ try:
         QTest.keyClick(p.console, Qt.Key_Return)
 
     # ---------- открыть ----------
-    QTest.keyClick(L.tree, Qt.Key_O, K)
+    def console_in(side, path, fs=None):
+        p = side.add_tab(path, "", index=side.bar.currentIndex() + 1, fs=fs or tclinux.LOCAL, console=True)
+        w.set_active(p)
+        p.tree.setFocus()
+        return p
+    QTest.keyClick(L.tree, Qt.Key_O, K)                                 # в соседней панели, фокус — в консоль
+    X = RS.current()
+    assert isinstance(X, ConsolePanel) and w.active is X and app.focusWidget() is X.console and LS.current() is L
+    until(lambda: idle(X), "напротив")
+    assert X.path == one
+    w.op_console_tab()                                                  # из консоли (меню) — ещё одна рядом
+    assert LS.bar.count() == 1 and RS.bar.count() == 3
+    until(lambda: idle(RS.current()), "вторая")
+    RS.close_tab(RS.index_of(RS.current()))
+    RS.close_tab(RS.index_of(X))
+    w.set_active(R)
+    R.load(one)
+    R.tree.setFocus()
+    QTest.keyClick(R.tree, Qt.Key_O, K)
+    R.load(two)
     T = LS.current()
     assert isinstance(T, ConsolePanel) and w.active is T and LS.bar.count() == 2 and w.fkeys.isVisible()
     until(lambda: idle(T), "нет приглашения")
@@ -118,12 +137,19 @@ try:
     assert LS.current() is T and app.focusWidget() is T.console
     QTest.keyClick(T.console, Qt.Key_Backtab, K | S)
     assert LS.current() is L
-    QTest.keyClick(L.tree, Qt.Key_Right, K)                             # Ctrl+←/→ — по вкладкам, и из консоли
+    QTest.keyClick(L.tree, Qt.Key_Right, A)                             # Alt+←/→ — по вкладкам, и из консоли
     assert LS.current() is T and app.focusWidget() is T.console
-    QTest.keyClick(T.console, Qt.Key_Left, K)
+    QTest.keyClick(T.console, Qt.Key_Left, A)
     assert LS.current() is L and app.focusWidget() is L.tree
-    QTest.keyClick(L.tree, Qt.Key_O, K)                                 # свободная консоль рядом — в неё
-    assert LS.current() is T and LS.bar.count() == 2
+    w.set_active(R)
+    R.tree.setFocus()
+    QTest.keyClick(R.tree, Qt.Key_O, K)                                 # свободная консоль напротив — в неё
+    assert LS.current() is T and LS.bar.count() == 2 and w.active is T and app.focusWidget() is T.console
+    sent, real = [], T.console.shell.write                              # Ctrl+←/→ — оболочке, по словам
+    T.console.shell.write = sent.append
+    QTest.keyClick(T.console, Qt.Key_Left, K)
+    T.console.shell.write = real
+    assert sent == [b"\x1b[1;5D"] and LS.current() is T, sent
     QTest.keyClick(T.console, Qt.Key_Right, K | S)
     assert w.active is R and app.focusWidget() is R.tree
     QTest.keyClick(R.tree, Qt.Key_Tab)                                  # Tab из файлов — в консоль
@@ -260,7 +286,11 @@ pty.spawn(["/bin/sh","-c",sys.argv[1]])' "$last"
     w.set_active(F)
     F.tree.setFocus()
     QTest.keyClick(F.tree, Qt.Key_O, K)
-    V = LS.current()
+    V = RS.current()
+    assert isinstance(V, ConsolePanel) and V.fs is srv and V.path == one
+    until(lambda: V.console.shell is not None and V.console.shell.ready and idle(V), "сервер напротив")
+    RS.close_tab(RS.index_of(V))
+    V = console_in(LS, one, srv)
     assert isinstance(V, ConsolePanel) and V.fs is srv
     until(lambda: V.console.shell is not None and V.console.shell.ready and idle(V), "вход на сервер")
     log = open(os.environ["SSHLOG"]).read()
@@ -324,22 +354,20 @@ pty.spawn(["/bin/sh","-c",sys.argv[1]])' "$last"
     w.set_active(LS.current())
 
     # ---------- Ctrl+W ----------
-    w.op_console_tab()
-    Z = LS.current()
+    Z = console_in(LS, two)
     until(lambda: idle(Z), "Z")
     Z.tree.setFocus()
-    LS.close_others(LS.index_of(Z))                                     # вкладка одна — Ctrl+← по словам
+    LS.close_others(LS.index_of(Z))                                     # вкладка одна — Alt+← оболочке
     sent = []
     Z.console.shell.write = sent.append
-    QTest.keyClick(Z.console, Qt.Key_Left, K)
+    QTest.keyClick(Z.console, Qt.Key_Left, A)
     del Z.console.shell.write
-    assert sent == [b"\x1b[1;5D"], sent
+    assert sent == [b"\x1b[1;3D"], sent
     QTest.keyClick(Z.console, Qt.Key_W, K)
     assert LS.bar.count() == 1 and not isinstance(LS.current(), ConsolePanel) and app.focusWidget() is LS.current().tree
 
     # ---------- запоминается ----------
-    w.op_console_tab()
-    T3 = LS.current()
+    T3 = console_in(LS, two)
     until(lambda: idle(T3), "T3")
     T3.console.change_dir(one)
     until(lambda: T3.path == one, "one")

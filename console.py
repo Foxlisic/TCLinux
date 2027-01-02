@@ -3,9 +3,9 @@
 Shell — запуск и обмен байтами, без знания о рисовании; Console — виджет: рисует, переводит клавиши и мышь
 в последовательности xterm, выделяет, прокручивает историю. Пока фокус здесь, клавиши идут программе в
 консоли, а не командам главного окна: себе оставляем только Ctrl+W, Ctrl+Shift+O, Ctrl+Shift+C/V, Shift+Insert,
-Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Ctrl+←/→, Ctrl+Tab, Ctrl+Shift+Tab,
+Shift+PgUp/PgDn/Home/End и Ctrl+колесо; во вкладке (tabbed) — ещё Alt+←/→, Ctrl+Tab, Ctrl+Shift+Tab,
 Ctrl+Shift+←/→. F9…F12 и Ctrl+F9 отдаём плагинам, пока оболочка ждёт команду. В полноэкранных программах (vim, nano, htop)
-Ctrl+W и Ctrl+←/→ — их; там работают Ctrl+Shift+W и Ctrl+Tab.
+Ctrl+W и Alt+←/→ — их; там работают Ctrl+Shift+W и Ctrl+Tab.
 """
 import errno
 import fcntl
@@ -262,7 +262,7 @@ class Console(QAbstractScrollArea):
         self.sel = None                                # ((строка, столбец), (…)) — сквозные номера
         self._drag = self._unit = None
         self.tabbed = False
-        self.alone = lambda: False                     # вкладка одна: Ctrl+←/→ — оболочке, по словам
+        self.alone = lambda: False                     # вкладка одна: Alt+←/→ — оболочке
         self.boot = None                               # как запустить оболочку, если не просто start(каталог)
         self.ended = False                             # ssh не удался: экран оставлен, Enter — ещё раз
         self._entered = self._was_busy = False         # нажали Enter; была занята при прошлом опросе
@@ -698,11 +698,11 @@ class Console(QAbstractScrollArea):
         if mods & ctrl and latin(k) == "w" and (mods == ctrl | shift or mods == ctrl and not self.screen.alt):
             self.command.emit("close")
             return
-        if self.tabbed and mods in (ctrl, ctrl | shift):
-            name = {(Qt.Key_Tab, False): "next", (Qt.Key_Backtab, True): "prev", (Qt.Key_Tab, True): "prev",
-                    (Qt.Key_Left, True): "left", (Qt.Key_Right, True): "right"}.get((k, bool(mods & shift)))
-            if mods == ctrl and not self.screen.alt and not self.alone():   # в vim и nano — по словам
-                name = name or {Qt.Key_Left: "prev", Qt.Key_Right: "next"}.get(k)
+        if self.tabbed and mods in (ctrl, ctrl | shift, Qt.AltModifier):
+            name = {(Qt.Key_Tab, ctrl): "next", (Qt.Key_Backtab, ctrl | shift): "prev", (Qt.Key_Tab, ctrl | shift): "prev",
+                    (Qt.Key_Left, ctrl | shift): "left", (Qt.Key_Right, ctrl | shift): "right"}.get((k, mods))
+            if mods == Qt.AltModifier and not self.screen.alt and not self.alone():   # в полноэкранных — программе
+                name = {Qt.Key_Left: "prev", Qt.Key_Right: "next"}.get(k)
             if name:
                 self.command.emit(name)
                 return
@@ -725,7 +725,7 @@ class Console(QAbstractScrollArea):
         if data in (b"\r", b"\x03", b"\x04", b"\x15"):  # Enter, Ctrl+C, Ctrl+D, Ctrl+U — строка снова пустая
             self.dirty = False
             self._entered = self._entered or data == b"\r"
-        else:
+        elif k not in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End):     # ход курсора ничего не набирает
             self.dirty = True
         self.send(data)
 
