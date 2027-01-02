@@ -5,7 +5,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 except ImportError:
@@ -67,18 +68,56 @@ try:
     # закреплённая вкладка: меню, Ctrl+W, средняя кнопка, «Закрыть остальные», запоминается
     def act(side, i, name):
         next(a for a in side.tab_menu(i).actions() if a.text() == name).trigger()
-    n, P = RS.bar.count(), RS.panels()[1]
+    n, P, was = RS.bar.count(), RS.panels()[1], RS.panels()
     act(RS, 1, "Закрепить")
-    assert P.pinned and RS.state()[0][1]["pinned"] is True and "pinned" not in RS.state()[0][0]
+    assert RS.panels() == [P, was[0], *was[2:]]                     # закреплённая — в начало
+    assert P.pinned and RS.state()[0][0]["pinned"] is True and "pinned" not in RS.state()[0][1]
     from settings import clean_tabs
-    assert [t.get("pinned") for t in clean_tabs(RS.state()[0])][:2] == [None, True]
+    assert [t.get("pinned") for t in clean_tabs(RS.state()[0])][:2] == [True, None]
+    Q = RS.panels()[2]
+    act(RS, 2, "Закрепить")
+    assert RS.panels()[:2] == [P, Q]                                # вторая — следом за первой
+    new = RS.add_tab(d, index=1, activate=False)                    # новая — не между закреплёнными
+    assert RS.panels()[:3] == [P, Q, new]
+    RS.close_tab(2)
+
+    def tug(i, j):
+        """Перетащить вкладку i за место вкладки j."""
+        a, b, y = RS.bar.tabRect(i).center(), RS.bar.tabRect(j), RS.bar.height() // 2
+        x1 = b.right() + 8 if j > i else b.left() - 8
+        QTest.mousePress(RS.bar, Qt.LeftButton, Qt.NoModifier, a)
+        for k in range(1, 11):
+            pos = QPointF(a.x() + (x1 - a.x()) * k / 10, y)
+            app.sendEvent(RS.bar, QMouseEvent(QEvent.MouseMove, pos, RS.bar.mapToGlobal(pos), Qt.NoButton, Qt.LeftButton,
+                                              Qt.NoModifier))
+        QTest.mouseRelease(RS.bar, Qt.LeftButton, Qt.NoModifier, QPoint(x1, y))
+        QTest.qWait(400)
+    rest = RS.panels()[2:]
+    tug(0, 1)
+    assert RS.panels() == [Q, P, *rest] and RS.current() is P       # между собой — можно
+    tug(0, 2)
+    assert RS.panels() == [P, Q, *rest], "закреплённая ушла к обычным"
+    tug(2, 0)
+    assert RS.panels() == [P, Q, *rest], "обычная встала раньше закреплённых"
+    act(RS, 0, "Открепить")
+    assert RS.panels() == [Q, P, *rest]                             # открепили — первая из обычных
+    act(RS, 0, "Открепить")
+    act(RS, 1, "Закрепить")
+    assert RS.panels()[0] is P
+    # запуск со списком из 1.37, где закреплённая стояла не в начале: текущая — та же
+    s2 = Settings(os.path.join(tmp, "s2.json"))
+    s2["tabs"] = {"left": [{"path": d, "name": "a"}, {"path": d, "name": "b", "pinned": True}, {"path": d, "name": "c"}],
+                  "left_current": 0, "right": [], "right_current": 0}
+    w2 = tclinux.MainWindow(None, None, s2)
+    assert [x.tab_name for x in w2.lside.panels()] == ["b", "a", "c"] and w2.lside.current().tab_name == "a"
+    w2.deleteLater()
     px = RS.bar.grab().toImage()
-    r = RS.bar.tabRect(1)
+    r = RS.bar.tabRect(0)
     assert px.pixelColor(r.x() + 4, r.center().y()).name() == theme.LIGHT["PIN"].lower()
-    assert not next(a for a in RS.tab_menu(1).actions() if a.text() == "Закрыть").isEnabled()
-    click(RS, 1, Qt.MiddleButton)
+    assert not next(a for a in RS.tab_menu(0).actions() if a.text() == "Закрыть").isEnabled()
+    click(RS, 0, Qt.MiddleButton)
     assert RS.bar.count() == n and "закреплена" in w.statusBar().currentMessage()
-    click(RS, 1); w.op_close_tab()
+    click(RS, 0); w.op_close_tab()
     assert RS.bar.count() == n and RS.current() is P
     extra = RS.add_tab(d); RS.add_tab(d)
     act(RS, RS.index_of(extra), "Закрыть остальные")

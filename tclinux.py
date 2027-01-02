@@ -1466,6 +1466,8 @@ class TabBar(QTabBar):
     на вкладки, открытые на сервере. Пока вкладку тащат мышкой, подложку не рисуем:
     во время анимации Qt сдвигает вкладки на смещения, которых нам не видно."""
 
+    dropped = Signal()                   # вкладку перетащили и отпустили
+
     def __init__(self):
         super().__init__()
         self.dragging = False
@@ -1509,6 +1511,7 @@ class TabBar(QTabBar):
         if self.dragging:
             self.dragging = False
             self.update()
+            self.dropped.emit()
 
 
 class PanelSide(QWidget):
@@ -1525,6 +1528,7 @@ class PanelSide(QWidget):
         self.bar.setDocumentMode(True)
         self.bar.setUsesScrollButtons(True)
         self.bar.currentChanged.connect(self._on_current)
+        self.bar.dropped.connect(self._pinned_first, Qt.QueuedConnection)   # когда Qt сам закончит с перетаскиванием
         self.bar.tabBarDoubleClicked.connect(self.rename_tab)
         self.bar.setContextMenuPolicy(Qt.CustomContextMenu)
         self.bar.customContextMenuRequested.connect(self._menu)
@@ -1563,7 +1567,8 @@ class PanelSide(QWidget):
         p.activated.connect(m.set_active)
         p.path_changed.connect(lambda _path, p=p: self._on_path(p))
         self.stack.addWidget(p)
-        i = self.bar.insertTab(self.bar.count() if index is None else index, "")
+        n = self.bar.count()                            # новая — не раньше закреплённых
+        i = self.bar.insertTab(n if index is None else max(index, sum(q.pinned for q in self.panels())), "")
         self.bar.setTabData(i, p)
         self._label(p)
         if activate or self.bar.count() == 1:
@@ -1595,9 +1600,22 @@ class PanelSide(QWidget):
         self.bar.setVisible(self.bar.count() > 1 or any(p is not None and p.pinned for p in self.panels()))
 
     def pin(self, i, on):
-        self.bar.tabData(i).pinned = on
+        p = self.bar.tabData(i)
+        if p.pinned == on:
+            return
+        edge = sum(q.pinned for q in self.panels())    # граница: закрепить — последней из закреплённых,
+        p.pinned = on
+        self.bar.moveTab(i, edge if on else edge - 1)   # открепить — первой из обычных
         self._show_bar()
         self.bar.update()
+
+    def _pinned_first(self):
+        """Закреплённые — всегда в начале: перетащенную через границу вернуть к своим. Порядок среди своих не меняем."""
+        if self.bar.dragging:
+            return
+        for to, p in enumerate(sorted(self.panels(), key=lambda q: not q.pinned)):
+            if self.index_of(p) != to:
+                self.bar.moveTab(self.index_of(p), to)
 
     def held(self, i) -> bool:
         """Закреплённую вкладку закрывает только сама программа (сервер отключён, оболочка вышла)."""
@@ -1774,14 +1792,17 @@ class MainWindow(QMainWindow):
         for side, key, cli, default in ((self.lside, "left", left, "~"), (self.rside, "right", right, "/")):
             cli = cli and (cli if "://" in cli else os.path.abspath(os.path.expanduser(cli)))
             saved = [{"path": cli, "name": ""}] if cli else clean_tabs(tabs.get(key))
+            opened = []
             for t in saved or [{"path": default, "name": ""}]:
                 p = side.add_tab(t["path"], t["name"], activate=False, console=t.get("console", False))
                 if t.get("fold"):
                     p.load(p.path, fold=t["fold"])
+                opened.append(p)
                 if t.get("pinned"):
                     side.pin(side.index_of(p), True)
             cur = tabs.get(f"{key}_current", 0) if not cli else 0
-            side.bar.setCurrentIndex(min(max(cur, 0), side.bar.count() - 1))
+            # по самой вкладке, а не по номеру: закреплённые могли встать вперёд
+            side.bar.setCurrentIndex(side.index_of(opened[min(max(cur, 0), len(opened) - 1)]))
 
         self.split = split = PanelSplitter(Qt.Horizontal)
         split.addWidget(self.lside)
